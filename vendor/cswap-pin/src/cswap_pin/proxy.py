@@ -4771,6 +4771,31 @@ def _reply_tee(headers, body, path: str) -> "_ReplyTee | None":
     return _ReplyTee(entry, session, body) if awaited else None
 
 
+class _ProfileTee:
+    """`_relay_response`'s tee (`start`, `feed`, `end`, as `_ReplyTee`'s) for a
+    SWAPPED profile answer: a 200 body is kept, whole, as the pinned account's
+    remembered profile (`remember_pin_profile`, T3510). It reads a plain body
+    because the request that arms it asks for identity."""
+
+    _MAX = 65536
+
+    def __init__(self, certdir):
+        self._certdir, self._code, self._buf = certdir, None, bytearray()
+
+    def start(self, code: int) -> None:
+        self._code = code
+
+    def feed(self, data: bytes) -> None:
+        if len(self._buf) <= self._MAX:
+            self._buf += data
+
+    def end(self) -> None:
+        code, buf, self._code = self._code, bytes(self._buf), None
+        if code == 200 and 0 < len(buf) <= self._MAX:
+            with contextlib.suppress(Exception):  # a statistic, not the relay
+                remember_pin_profile(self._certdir, buf)
+
+
 def _affinity_capture(certdir, headers, body: bytes, path: str,
                       inject=None) -> bool:
     """Keep ``body`` as its session's last main-thread body when armed and it
@@ -5348,11 +5373,50 @@ def _is_profile_route(path: str) -> bool:
     return path.split("?", 1)[0].rstrip("/") == "/api/oauth/profile"
 
 
+def _is_settings_route(path: str) -> bool:
+    """CC's managed-settings fetch, bare or with a query."""
+    return path.split("?", 1)[0].rstrip("/") == "/api/claude_code/settings"
+
+
 # WHY a policy 503 says it, on the MITM and the absolute-form path alike.
 _POLICY_NO_MINT = ("the org-policy question needs the pinned token and none "
                    "could be minted; no other account answers it")
 _POLICY_REFUSED = ("the pinned token was refused ({code}) on the org-policy "
                    "question; no other account answers it")
+_PROFILE_NO_MINT = ("the account-profile question needs the pinned token and "
+                    "none could be minted; no other account answers it")
+_PROFILE_REFUSED = ("the pinned token was refused ({code}) on the "
+                    "account-profile question; no other account answers it")
+_SETTINGS_NO_MINT = ("the managed-settings fetch needs the pinned token and "
+                     "none could be minted; no other account answers it")
+_SETTINGS_REFUSED = ("the pinned token was refused ({code}) on the "
+                     "managed-settings fetch; no other account answers it")
+
+
+def _never_as_another_account(path: str):
+    """`(no-mint wording, refused wording)` of a route that is answered 503
+    rather than on the session's own bearer, else None.
+
+    The org-policy route (a denial is permanent) and, since CC 2.1.326, the
+    profile route: its answer names the live account, which CC writes to
+    `oauthAccount` and, when the answer is stamped, to the stored
+    `claudeAiOauth` ids that `jH()` prefers, so a changed owner turns Remote
+    Control off. A failed startup refetch writes nothing; a failed one at
+    /login falls back to the token exchange's ids (`tokenAccount`, the real
+    account), so a mint that is only SLOW or DEFERRED answers the remembered
+    profile instead (`_pin_token_or_memo`, T3510) and a token that cannot be
+    had at all is left to cswap (T3508).
+
+    And the managed-settings route: the live login's answer is its org's
+    settings (`disableBypassPermissionsMode`, `defaultMode`), which CC writes
+    to the shared `remote-settings.json` of sessions that run as the pin."""
+    if _is_policy_route(path):
+        return _POLICY_NO_MINT, _POLICY_REFUSED
+    if _is_profile_route(path):
+        return _PROFILE_NO_MINT, _PROFILE_REFUSED
+    if _is_settings_route(path):
+        return _SETTINGS_NO_MINT, _SETTINGS_REFUSED
+    return None
 
 
 def is_pinned_route(path: str, ua: str = "") -> bool:
@@ -5465,9 +5529,17 @@ def is_pinned_route(path: str, ua: str = "") -> bool:
     # pin too. Asking under the active account applies one org's restrictions
     # to another org's session, which is the exact thing the pin exists to
     # prevent. EXACT MATCH, not an ``/api/claude_code/`` prefix, for the same
-    # reason validate is: nothing else known under that subtree is decided by
-    # ownership, and a prefix would swap routes nobody has looked at.
-    if _is_policy_route(path):
+    # reason validate is: nothing else known under that subtree (bar the
+    # settings route below) is decided by ownership, and a prefix would swap
+    # routes nobody has looked at.
+    #
+    # ``/api/claude_code/settings`` (CC 2.1.330, hourly) on the live login's
+    # bearer wrote an Enterprise org's managed settings to
+    # ``remote-settings.json`` (disableBypassPermissionsMode, defaultMode), so
+    # every live session dropped out of bypassPermissions though its work
+    # travels as the pin. CC rewrites that file from its next successful
+    # answer, so the swap alone replaces a stale copy.
+    if _is_policy_route(path) or _is_settings_route(path):
         return True
     # Bridge attachments: CC fetches `/api/oauth/files/<uuid>/content` with the
     # OAuth bearer and renders any non-200 as "could not be downloaded". The
@@ -8550,6 +8622,9 @@ def remember_pin_identity(certdir, identity: dict | None, *,
     """
     p = Path(certdir) / _PIN_IDENTITY_NAME
     if not identity:
+        # THE PROFILE BODY GOES WITH THE RECORD it was answered for (T3510).
+        with contextlib.suppress(OSError):
+            (Path(certdir) / _PIN_PROFILE_NAME).unlink(missing_ok=True)
         # `missing_ok=True` already absorbs "was never there" -- anything
         # still raising here is a REFUSED unlink (permission denied, a
         # read-only mount), and `_current_target` now reads this file's
@@ -8590,6 +8665,54 @@ def remembered_pin_identity(certdir) -> dict | None:
     except (OSError, ValueError, TypeError):
         return None
     return d if isinstance(d, dict) and d.get("accountUuid") else None
+
+
+#: The last `/api/oauth/profile` body the pin's own bearer was answered, kept
+#: whole beside `pin-identity.json` (never inside it: that dict is spliced
+#: into `oauthAccount` and its mere presence reads as "not cleared", bb9e275).
+_PIN_PROFILE_NAME = "pin-profile.json"
+
+#: How long a pinned profile question waits for its bearer when a body is
+#: remembered. Claude Code's FIRST profile fetch of a /login gives up at 10 s
+#: and a failed first answer is what turns its stored ids into the real
+#: account's; the mint's own bound (`_MINT_LOCK_BOUND_S`) is longer.
+_PROFILE_MINT_WAIT_S = 8.0
+
+
+def _profile_body_uuid(raw: bytes) -> "str | None":
+    """The account uuid a profile body names, or None when it is not one."""
+    try:
+        ident = profile_identity_from(json.loads(raw))
+    except (ValueError, TypeError):
+        return None
+    return ident["accountUuid"] if ident else None
+
+
+def remember_pin_profile(certdir, raw: bytes) -> bool:
+    """Keep ``raw``, a profile answer the pin's bearer got, for the pinned
+    account only: a body that names another account than
+    `remembered_pin_identity` (or any when there is none) is not kept."""
+    ident = remembered_pin_identity(certdir)
+    if not ident or _profile_body_uuid(raw) != ident["accountUuid"]:
+        return False
+    try:
+        (Path(certdir) / _PIN_PROFILE_NAME).write_bytes(raw)
+    except OSError:
+        return False  # a pin that cannot cache its profile still pins
+    return True
+
+
+def remembered_pin_profile(certdir) -> "bytes | None":
+    """What :func:`remember_pin_profile` kept, only while it still names the
+    pinned account. Read from disk each time: a clear runs in another
+    process."""
+    try:
+        raw = (Path(certdir) / _PIN_PROFILE_NAME).read_bytes()
+    except (OSError, TypeError):
+        return None
+    ident = remembered_pin_identity(certdir)
+    return raw if ident and _profile_body_uuid(raw) == ident["accountUuid"] \
+        else None
 
 
 def _restore_record_from_wiring(
@@ -10438,8 +10561,8 @@ def _pin_is_noop(provider) -> bool:
 def _pin_stands_down(provider) -> bool:
     """Whether the pin is cleared or IS the live login (`pin_stands_down`),
     False for a provider without the hook: a bare test callable is a pin that
-    simply failed to mint, which is the safe reading for the org-policy
-    question."""
+    simply failed to mint, which is the safe reading for the org-policy and
+    profile questions."""
     try:
         return bool(getattr(provider, "pin_stands_down", None)
                     and provider.pin_stands_down())
@@ -23640,15 +23763,18 @@ class PinProxy:
         stalled-store wording, which is the only cause this used to answer
         for.
 
-        THE ORG-POLICY ROUTE HAS ITS OWN COOLDOWN SLOT: its 503 repeats for as
-        long as the pin cannot mint, and sharing the budget would let that
-        burst swallow the next blind-mint line above.
+        THE ORG-POLICY, PROFILE AND SETTINGS ROUTES EACH HAVE THEIR OWN
+        COOLDOWN SLOT:
+        their 503s repeat for as long as the pin cannot mint, and sharing the
+        budget would let that burst swallow the next blind-mint line above.
         """
         # A DEPARTING DAEMON'S ANSWER ENDS ITS SOCKET, as `_relay_response`'s
         # does: the MITM loop would otherwise serve the next request on it.
         close = close or this_process_is_draining()
         now = time.monotonic()
         slot = ("_policy_refused_at" if _is_policy_route(path)
+                else "_profile_refused_at" if _is_profile_route(path)
+                else "_settings_refused_at" if _is_settings_route(path)
                 else "_stall_refused_at")
         last = getattr(self, slot, None)
         if last is None or now - last >= _BUSY_REPORT_COOLDOWN_S:
@@ -23666,6 +23792,62 @@ class PinProxy:
                 + (b"Connection: close\r\n\r\n" if close
                    else b"Connection: keep-alive\r\n\r\n")
             )
+        except OSError:
+            pass
+        return not close
+
+    def _pin_token_or_memo(self, path: str):
+        """`(token, memo)`: what the pin's token provider answers a pinned
+        `path`, and, for the profile question only, the pinned account's own
+        remembered profile (`remembered_pin_profile`) to answer in place of a
+        503 when the token is not coming in time (T3510).
+
+        CC 2.1.326 fixes a /login's stored ids from its FIRST profile answer
+        (10 s) and from the token exchange's account when that fails, and its
+        one retry writes only `oauthAccount`, so a 503 or a timeout there
+        raises the owner ask that turns Remote Control off. `memo` is set when
+        a body is remembered for the pinned account AND the provider has not
+        answered within `_PROFILE_MINT_WAIT_S` (a slow mint, or a stall: it
+        runs on in its own thread and warms the cache for the next request) or
+        answered None as a DEFERRAL (`pin_is_noop` while `pin_stands_down` is
+        False: a usable slot with a token owed). The caller still refuses a
+        stood-down pin, and an answer of None for any other cause (no
+        credential, a refused refresh) stays a 503. Without a remembered body
+        the provider is called here, exactly as before."""
+        memo = (remembered_pin_profile(getattr(self, "_certdir", None))
+                if _is_profile_route(path) else None)
+        provider = self._pin_token_provider
+        if memo is None:
+            return provider(), None
+        box: list = []
+        worker = threading.Thread(
+            target=lambda: box.append(provider()), name="pin-profile-mint",
+            daemon=True)
+        worker.start()
+        worker.join(_PROFILE_MINT_WAIT_S)
+        if not box:
+            return None, memo
+        token = box[0]
+        return token, memo if token is None and _pin_is_noop(provider) else None
+
+    def _serve_remembered_profile(self, tls, method: str, path: str,
+                                   raw: bytes, close: bool = False) -> bool:
+        """Answer a pinned profile question 200 from `raw`, the pinned
+        account's own last answer (`_pin_token_or_memo`). NO `request-id`, as
+        every swapped profile answer (d8e6587). Keeps the connection like
+        `_refuse_stalled_mint`; True when it lives on."""
+        close = close or this_process_is_draining()
+        _log_lifecycle(
+            f"{method} {path} answered 200 from the remembered profile of the "
+            f"pinned account: no pinned token in hand within "
+            f"{_PROFILE_MINT_WAIT_S:.0f}s or its refresh was deferred, and a "
+            "failed first profile fetch at a /login would record the live "
+            "account as the session owner")
+        try:
+            tls.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Content-Length: %d\r\nConnection: %s\r\n\r\n" % (
+                    len(raw), b"close" if close else b"keep-alive") + raw)
         except OSError:
             pass
         return not close
@@ -24100,7 +24282,7 @@ class PinProxy:
             connector = is_connector_route(rel) and connectors_follow_pin(
                 self._certdir)
             if connector or is_pinned_route(rel, ua):
-                token = self._pin_token_provider()
+                token, memo = self._pin_token_or_memo(rel)
                 # THE SAME PRE-CHECK THE MITM PATH MAKES (see its own note
                 # above `_wait_for_pin_token`'s call there). Without it, a
                 # stalled credential store pays this thread's own
@@ -24114,13 +24296,18 @@ class PinProxy:
                 ) and self._pin_token_provider.mint_stalled():
                     self._refuse_stalled_mint(conn, method, rel, close=True)
                     return False
-                # THE MITM PATH'S ORG-POLICY RULE, FOR THE SAME REASON (see
-                # the note above its own call): a failed or deferred mint
-                # answers 503, never the session's bearer.
-                if token is None and _is_policy_route(rel) \
+                # THE MITM PATH'S ORG-POLICY AND PROFILE RULE, FOR THE SAME
+                # REASON (see the note above its own call): a failed or
+                # deferred mint answers 503, never the session's bearer.
+                no_fallback = _never_as_another_account(rel)
+                if token is None and no_fallback \
                         and not _pin_stands_down(self._pin_token_provider):
-                    self._refuse_stalled_mint(
-                        conn, method, rel, _POLICY_NO_MINT, close=True)
+                    if memo:
+                        self._serve_remembered_profile(
+                            conn, method, rel, memo, close=True)
+                    else:
+                        self._refuse_stalled_mint(
+                            conn, method, rel, no_fallback[0], close=True)
                     return False
                 token = self._wait_for_pin_token(method, rel, token)
                 if token and any(h.split(":", 1)[0].strip().lower()
@@ -24142,6 +24329,12 @@ class PinProxy:
                               else h)
                         for h in headers
                     ]
+                    if _is_profile_route(rel):
+                        # PLAIN, for the remembered profile's tee below
+                        # (`_forward` asks the same).
+                        headers = [h for h in headers if h.split(":", 1)[0]
+                                   .strip().lower() != "accept-encoding"
+                                   ] + ["Accept-Encoding: identity"]
                 # TRACED LIKE THE MITM PATH. Untraced, a feature travelling
                 # here leaves the same evidence as one that never ran.
                 self._tunnel_trace(
@@ -24319,14 +24512,15 @@ class PinProxy:
                 if hdrs is None:
                     break
                 if pending_refusal is not None and not retry \
-                        and _is_policy_route(rel):
-                    # THE ORG-POLICY QUESTION NEVER FALLS BACK (the MITM
-                    # take-back's rule): the last attempt would be the
-                    # session's own bearer, so the pin's refusal is a local
-                    # 503 instead, and the refusal's own line is the one log.
+                        and (wording := _never_as_another_account(rel)):
+                    # THE ORG-POLICY AND PROFILE QUESTIONS NEVER FALL BACK
+                    # (the MITM take-back's rule): the last attempt would be
+                    # the session's own bearer, so the pin's refusal is a
+                    # local 503 instead, and the refusal's own line is the
+                    # one log.
                     self._refuse_stalled_mint(
                         conn, method, rel,
-                        _POLICY_REFUSED.format(code=pending_refusal),
+                        wording[1].format(code=pending_refusal),
                         close=True)
                     return False
                 if pending_refusal == 401 and artifact and not retry:
@@ -24433,17 +24627,25 @@ class PinProxy:
                     #
                     # NO `path=`/`certdir=`/`auth=` (T1041 finding 5): none of
                     # what they enable is owed here — the standalone RC
-                    # client's absolute-form routes gate on none of them.
+                    # client's absolute-form routes gate on none of them. The
+                    # ONE `path=` is the settings fetch's, whose 404 the relay
+                    # must not take back (see the status check there).
+                    ptee = (_ProfileTee(self._certdir)
+                            if retry and _is_profile_route(rel) else None)
                     result = _relay_response(
                         up, conn, getattr(self._local, "cid", 0),
                         reject_on_auth_error=retry,
                         drop_request_id=retry and _is_profile_route(rel),
+                        tee=ptee,
                         method=method,
+                        path=rel if _is_settings_route(rel) else None,
                         on_status=lambda st: (
                             _release_bridge_hold(),
                             setattr(self._local, "relayed", st)),
                         note_hop=host == UPSTREAM_HOST and secure,
                     )
+                    if ptee is not None:
+                        ptee.end()
                     if isinstance(result, _AuthRejected):
                         pending_refusal = result.code
                         continue
@@ -24636,7 +24838,8 @@ class PinProxy:
         swapped = False
         original_headers = list(headers)
         if pinned:
-            token = _tok if _tok_fetched else self._pin_token_provider()
+            token, memo = ((_tok, None) if _tok_fetched
+                           else self._pin_token_or_memo(path))
             # A STALL, NOT A FAIL-OPEN CASE. `provider()` above just gave up
             # on `refresh_lock` after `_MINT_LOCK_BOUND_S` rather than queue
             # behind a credential store that may never answer (measured: a
@@ -24645,7 +24848,9 @@ class PinProxy:
             # nothing serving it. Fail THIS request fast instead of joining
             # them; the fail-open path below is for a credential that was
             # actually asked and answered no.
-            if token is None and not connector and getattr(
+            # NOT WITH A MEMO (T3510): the provider ran on its own thread, and
+            # this flag is per thread, so it would be an earlier request's.
+            if token is None and not connector and not memo and getattr(
                     self._pin_token_provider, "mint_stalled", None
             ) and self._pin_token_provider.mint_stalled():
                 return self._refuse_stalled_mint(tls, method, path)
@@ -24659,10 +24864,20 @@ class PinProxy:
             # ponytail: a cache-less cold start then refuses only a NEW
             # /remote-control ("Couldn't verify"), never a live bridge;
             # accepted, since the fall-open's cost is cutting live sessions.
-            if token is None and _is_policy_route(path) \
+            # THE PROFILE QUESTION TOO (CC 2.1.326, see
+            # `_never_as_another_account`): its answer as the live account
+            # moves the session owner. A failed startup refetch writes nothing;
+            # a failed one at /login falls back to the token exchange's ids:
+            # a slow or deferred mint answers `memo` (T3510), a token that
+            # cannot be had at all is left to cswap (T3508).
+            no_fallback = _never_as_another_account(path)
+            if token is None and no_fallback \
                     and not _pin_stands_down(self._pin_token_provider):
+                if memo:
+                    return self._serve_remembered_profile(
+                        tls, method, path, memo)
                 return self._refuse_stalled_mint(
-                    tls, method, path, _POLICY_NO_MINT)
+                    tls, method, path, no_fallback[0])
             token = self._wait_for_pin_token(method, path, token)
             if token:
                 # NESTED, NOT A SINGLE `and` (T1193). A token that resolved
@@ -24959,20 +25174,21 @@ class PinProxy:
                     # active account is never right. It logs under its own path.
                     artifact = connector or is_artifact_route(clean_path)
                     as_403 = artifact and keep.code == 401
-                    # THE ORG-POLICY QUESTION NEVER FALLS BACK EITHER: the same
-                    # rule as the failed mint above, so the pin's refusal is
-                    # a local 503, not a resend on the session's bearer. ONE
-                    # LOG LINE: the refusal's own, which carries the code.
-                    policy = _is_policy_route(clean_path)
-                    if not policy:
+                    # THE ORG-POLICY AND PROFILE QUESTIONS NEVER FALL BACK
+                    # EITHER: the same rule as the failed mint above, so the
+                    # pin's refusal is a local 503, not a resend on the
+                    # session's bearer. ONE LOG LINE: the refusal's own, which
+                    # carries the code.
+                    no_fallback = _never_as_another_account(clean_path)
+                    if not no_fallback:
                         self._note_swap_refused(
                             keep.code, method, clean_path,
                             "relayed as the pin as 403" if as_403 else
                             "relayed as the pin" if artifact else "fell-back")
-                    if policy:
+                    if no_fallback:
                         keep = self._refuse_stalled_mint(
                             tls, method, path,
-                            _POLICY_REFUSED.format(code=keep.code))
+                            no_fallback[1].format(code=keep.code))
                     elif as_403:
                         keep = self._artifact_403(tls, close=False)
                     else:
@@ -25278,7 +25494,9 @@ class PinProxy:
                 and (_TRACE is not None
                      or trace_target(getattr(self, "_certdir", None)))
                 else "")
-            tee = _reply_tee(headers, body, path)
+            tee = (_ProfileTee(getattr(self, "_certdir", None))
+                   if swapped and _is_profile_route(path)
+                   else _reply_tee(headers, body, path))
             out = [f"{method} {path} HTTP/1.1".encode("latin1")]
             sent_host = False
             # _read_body decoded a chunked body, and the transfer-coding
@@ -28673,6 +28891,32 @@ def _unified_reset(lines: list[bytes]) -> "float | None":
         return None
 
 
+_LATCH_GUARD_HEADERS = (
+    b"anthropic-ratelimit-unified-status",
+    b"anthropic-ratelimit-unified-overage-status",
+    b"anthropic-ratelimit-unified-representative-claim",
+)
+
+
+def _overage_in_use_cannot_latch(lines: list[bytes]) -> bool:
+    """Whether Claude Code 2.1.331's own guard skips the "credits required"
+    latch for this head: unified status `rejected` AND overage-status
+    `allowed` or `allowed_warning` AND representative-claim anything but
+    `seven_day_overage_included` (absent counts as another). Raw values, case-
+    sensitive, as the client compares them (the relay's lowercased `vl` is
+    not). A repeated guard header fails closed: the client may read the other
+    copy."""
+    seen: dict[bytes, list[bytes]] = {}
+    for line in lines[1:]:
+        k, _, v = line.partition(b":")
+        if (k := k.strip().lower()) in _LATCH_GUARD_HEADERS:
+            seen.setdefault(k, []).append(v.strip())
+    status, overage, claim = (seen.get(k, []) for k in _LATCH_GUARD_HEADERS)
+    return (status == [b"rejected"]
+            and overage in ([b"allowed"], [b"allowed_warning"])
+            and len(claim) < 2 and claim != [b"seven_day_overage_included"])
+
+
 def _relay_response(
     up: ssl.SSLSocket,
     client: ssl.SSLSocket,
@@ -28793,6 +29037,9 @@ def _relay_response(
     # permanent; anything else is the origin's own answer and belongs to it.
     # A KEPT session's 404 is not a refusal of the account (see
     # `_affinity_relay_404`): it is relayed, and its 429 is taken back instead.
+    # THE SETTINGS FETCH'S 404 IS RELAYED TOO: on the pin's token it is that
+    # account's "no settings" (CC then writes `{}`), and taken back it would
+    # be answered by the live login's org.
     # A FOLLOWED request's is relayed too (T2670 measured a 404 is no account's
     # refusal), and its 403 is taken back only once it is known not to be the
     # access-grant refusal: the active account's grant 403 is what the 401
@@ -28829,7 +29076,8 @@ def _relay_response(
     if (reject_on_auth_error or affinity or following) and not _walled_401 and any(
         status_line.startswith(b"HTTP/1.1 " + c)
         for c in ((b"401", b"403", b"429") if kept
-                  else (b"401", b"403") if following
+                  else (b"401", b"403")
+                  if following or _is_settings_route(path or "")
                   else (b"401", b"403", b"404"))
     ):
         if _TRACE is not None:
@@ -28977,6 +29225,16 @@ def _relay_response(
             # renders a false "resets in ~Ns" on a relay; `x-should-retry:
             # false` would stop the retry the relay depends on. Stripped
             # either way.
+            continue
+        # Claude Code latches a `true` per process ("credits required", cleared
+        # only by /login) while the pin moves that process between accounts, so
+        # a latch set under any serving account outlives the next switch, and
+        # the `true` is dropped. The exception is a head its own guard skips
+        # (`_overage_in_use_cannot_latch`): nothing latches there, and the
+        # `true` is what keeps its overage billing signals. A wall strip above
+        # takes it first.
+        if (kl == b"anthropic-ratelimit-unified-overage-in-use" and vl == b"true"
+                and not _overage_in_use_cannot_latch(lines)):
             continue
         if kl in _HOP_BY_HOP_BYTES or (drop_request_id and kl == b"request-id"):
             continue
@@ -29281,6 +29539,15 @@ class _PumpLoop:
             self._pending.clear()
             self._draining.clear()
             self._last_move = 0.0
+            # THE SELECTOR'S KEYS TOO: a socket a case closed itself leaves its
+            # key behind, and the next pair to land on that fd number then has
+            # `add` swallow the KeyError and close the pair at once.
+            for key in list(self._sel.get_map().values()):
+                if key.fileobj is not self._wake_r:
+                    try:
+                        self._sel.unregister(key.fileobj)
+                    except (KeyError, ValueError, OSError):
+                        pass
         for o in self._siblings:
             o.reset_for_tests()
 

@@ -716,10 +716,11 @@ class TestPinProxyServer:
             ("/api/oauth/profile", "claude-code/2.1.304", False, False),
             ("/api/oauth/profile?a=b", "claude-code/2.1.304", False, False),
             ("/api/oauth/profile", "claude-swap/1.0", False, True),
-            # the swap was refused: the unswapped fall-back answer is the
-            # active account's own and keeps its stamp
-            ("/api/oauth/profile", "claude-code/2.1.304", True, True),
             ("/api/oauth/validate", "claude-code/2.1.304", False, True),
+            # the swap was refused: another route's unswapped fall-back answer
+            # is the active account's own and keeps its stamp (a profile has
+            # none: TestTheProfileQuestionIsNeverAnsweredAsAnotherAccount)
+            ("/api/oauth/validate", "claude-code/2.1.304", True, True),
         ):
             upstream = _FakeUpstream(
                 certdir, reply=reply, reject_status=401,
@@ -737,6 +738,9 @@ class TestPinProxyServer:
                     ua=ua, method="GET", body="", headers_out=got)
                 assert status == 200, (path, ua, refuse)
                 assert ("request-id" in got) is kept, (path, ua, refuse, got)
+                if refuse:  # the take-back ran: the refused swap, then as arrived
+                    assert upstream.auths_seen == [
+                        "Bearer PIN-TOKEN", "Bearer disk-token"], upstream.auths_seen
             finally:
                 proxy.stop()
                 upstream.stop()
@@ -9898,6 +9902,37 @@ def test_a_proxy_accept_loop_serving_before_run_cases_is_stopped_and_not_blamed(
         srv._srv.close()
 
 
+def test_a_pump_reset_forgets_the_selector_keys_of_sockets_a_case_closed():
+    """T3572: `reset_for_tests` cleared the maps and left the selector's keys,
+    so a socket a case closed itself (never through `release_pairs`) kept its
+    fd number registered, and the next pair to land on it had `add` swallow the
+    KeyError and close that pair: `release_pairs` read 0 where it held a
+    tunnel. Which case failed depended on what ran before it (the suite lost a
+    fixed order when the duplicate aggregators went), so the reset is where it
+    is fixed. The key is filed by hand: through `add`, the loop thread may
+    clean the pair up before the reset and hide the leftover."""
+    import selectors
+
+    import cswap_pin.proxy as pp
+
+    a, b = socket.socketpair()
+    with pp._PUMP._lock:
+        pp._PUMP._sel.register(a, selectors.EVENT_READ)
+    stale = a.fileno()
+    a.close()
+    b.close()
+    pp._PUMP.reset_for_tests()
+    c, d = socket.socketpair()      # the lowest free fds are the stale ones
+    try:
+        assert stale in (c.fileno(), d.fileno()), "the fd number was not reused"
+        pp._PUMP.add(c, d, lambda: None, kind="bridge")
+        assert pp._PUMP.release_pairs("bridge") == 1, (
+            "the pair was closed at `add`: a stale selector key held its fd")
+    finally:
+        c.close()
+        d.close()
+
+
 class TestDrainReportsWhatItCut:
     """The drain line must say what was still open, not always zero.
 
@@ -12898,9 +12933,13 @@ class TestDrainReportsWhatItCut:
         # prose. The invariant is that the pinned block REUSES the sweep's
         # fetch instead of making its own; that is one line, and reverting it
         # is what brings the double fetch back.
-        assert "token = _tok if _tok_fetched else self._pin_token_provider()" in body, (
+        # (T3510: the fetch is `_pin_token_or_memo`'s now, which calls the
+        # provider once itself, so the reuse is the `(_tok, None)` arm.)
+        assert re.search(
+            r"\(_tok, None\) if _tok_fetched\s+else "
+            r"self\._pin_token_or_memo\(path\)", body), (
             "the pinned block fetches its own token again instead of reusing "
-            "the sweep's — a pinned route that also sweeps pays twice")
+            "the sweep's: a pinned route that also sweeps pays twice")
         assert "_tok_fetched" in body, (
             "no sentinel, so a falsy test would re-fetch whenever the "
             "provider legitimately answers None")
@@ -15161,10 +15200,9 @@ class TestDrainReportsWhatItCut:
             assert len(ended) == 1, (
                 f"`on_close` ran {len(ended)} times for one pair: {ended!r}")
         finally:
-            # RELEASE BEFORE THE RESET: `reset_for_tests` forgets the pair but
-            # leaves its sockets' selector keys, and a later test whose new
-            # socket reuses a closed fd number then has `add` swallow the
-            # KeyError and close its pair, so the tunnel never opens.
+            # RELEASE BEFORE THE RESET: `reset_for_tests` forgets the pair, and
+            # (since T3572) its selector keys, but only `release_pairs` runs the
+            # pair's `on_close` and closes the sockets.
             _PUMP.release_pairs()
             _PUMP.reset_for_tests()
             for s_ in (feed, a, b, sink, feed2, c, d, sink2):
@@ -19407,25 +19445,39 @@ class TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount:
         return pp.make_pin_token_provider(_Sw(), "2", "pin@example.com")
 
     def _ask(self, certdir, provider, path=None, lines=None,
-             reject=("pin-token",), reject_status=403):
+             reject=("pin-token",), reject_status=403, ua=None,
+             out=None, reply=None, extra_headers=None, trace=None):
         """One GET of `path` (the policy route by default) with the session's
         own bearer through a real daemon; `(status, bearers the upstream
-        saw)`. `lines` collects the lifecycle log."""
+        saw)`. `lines` collects the lifecycle log; `ua` is the User-Agent;
+        `out` is filled with the reply's `headers` and `body` and the request
+        `heads` the upstream saw; `reply` is the upstream's whole 200;
+        `trace` is a file the request trace is armed to and ticked open."""
         import cswap_pin.proxy as pp
         from cswap_pin.proxy import PinProxy
 
         upstream = _FakeUpstream(certdir, reject_bearer=set(reject),
-                                 reject_status=reject_status)
+                                 reject_status=reject_status, reply=reply)
         proxy = PinProxy(certdir=certdir, pin_token_provider=provider,
                          upstream=("127.0.0.1", upstream.port))
         real_log = pp._log_lifecycle
         if lines is not None:
             pp._log_lifecycle = lines.append
+        if trace is not None:
+            (certdir / pp._TRACE_SWITCH_FILE).write_text(str(trace))
+            pp._TRACE_CACHE.clear()
         proxy.start()
         try:
+            if trace is not None:
+                proxy._trace_tick()  # the only thing that opens the handle
+            hdrs, body = {}, []
             status = _request_through_proxy(
                 proxy.port, certdir / "ca.pem", path or self.POLICY,
-                bearer="session-bearer", method="GET", body=None)
+                bearer="session-bearer", method="GET", body=None, ua=ua,
+                headers_out=hdrs, body_out=body, extra_headers=extra_headers)
+            if out is not None:
+                out.update(headers=hdrs, body=body[0],
+                           heads=list(upstream.heads_seen))
             return status, list(upstream.auths_seen)
         finally:
             proxy.stop()
@@ -19516,18 +19568,22 @@ class TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount:
                     "fell-back") in lines, (name, lines)
 
     def _ask_absolute(self, certdir, provider, path=None, lines=None,
-                      reject=("pin-token",)):
+                      reject=("pin-token",), ua=None, reject_status=403,
+                      out=None, ok=b"HTTP/1.1 200 OK\r\nContent-Length: 0"
+                      b"\r\n\r\n", accept=None):
         """The absolute-form twin of `_ask` (`claude remote-control`'s own
         form): one GET of `path` with the session's own bearer through a real
-        daemon and a recording hop that refuses every bearer in `reject`;
-        `(the reply's first bytes, the requests the hop saw)`."""
+        daemon and a recording hop that refuses every bearer in `reject` and
+        answers `ok` to the rest; `(the reply's first bytes, the requests the
+        hop saw)`. `out` gets the whole reply's `head` and `body`."""
         import cswap_pin.proxy as pp
         from cswap_pin.proxy import PinProxy, write_upstream_hint
 
         chain = _RecordingChain(
-            lambda req: (b"HTTP/1.1 403 X\r\nContent-Length: 0\r\n\r\n"
+            lambda req: (f"HTTP/1.1 {reject_status} X\r\nContent-Length: 0"
+                         "\r\n\r\n".encode()
                          if any(f"Bearer {b}".encode() in req for b in reject)
-                         else b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+                         else ok))
         real_log = pp._log_lifecycle
         if lines is not None:
             pp._log_lifecycle = lines.append
@@ -19539,19 +19595,37 @@ class TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount:
             proxy.start()
             c = socket.create_connection(("127.0.0.1", proxy.port), timeout=10)
             try:
-                c.sendall(
+                c.sendall((
                     f"GET https://api.anthropic.com{path or self.POLICY} "
                     "HTTP/1.1\r\nHost: api.anthropic.com\r\n"
-                    "Authorization: Bearer session-bearer\r\n\r\n"
-                    .encode("latin1"))
-                got = c.recv(256)
+                    + (f"User-Agent: {ua}\r\n" if ua else "")
+                    + (f"Accept-Encoding: {accept}\r\n" if accept else "")
+                    + "Authorization: Bearer session-bearer\r\n\r\n"
+                ).encode("latin1"))
+                # the whole reply (head, then Content-Length bytes), not the
+                # first segment: a profile answer is more than 256 bytes
+                got = c.recv(65536)
+                head, _, rest = got.partition(b"\r\n\r\n")
+                want = next((int(ln.split(b":")[1]) for ln in head.split(b"\r\n")
+                             if ln.lower().startswith(b"content-length:")), 0)
+                while b"\r\n\r\n" in got and len(rest) < want:
+                    more = c.recv(65536)
+                    if not more:
+                        break
+                    got += more
+                    rest += more
             finally:
                 c.close()
+            if out is not None:
+                out.update(head=head, body=rest)
             return got, list(chain.seen)
         finally:
             if proxy:
                 proxy.stop()
             chain.stop()
+            # the hop it hinted is dead now: a later MITM ask on this certdir
+            # would dial it and be refused for that reason
+            (certdir / "upstream.json").unlink(missing_ok=True)
             pp._log_lifecycle = real_log
 
     def case_an_absolute_form_failed_or_deferred_mint_answers_503(
@@ -19655,37 +19729,577 @@ class TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount:
             "POST /v1/environments/bridge refused (503): blind"], lines
 
 
-class TestEverySmallCaseHolder:
-    """Every small case-holder in this file, as ONE pytest test.
+class TestTheProfileQuestionIsNeverAnsweredAsAnotherAccount:
+    """CC 2.1.326 PICKS ITS SESSION OWNER from `claudeAiOauth.accountUuid` and
+    `organizationUuid` when the stored login carries them, else from
+    `oauthAccount`, and behind `tengu_bubbly_fountain` an owner that changes
+    mid-session shows an ask that turns Remote Control off. A pinned
+    `/api/oauth/profile` that leaves on CC's own bearer names the LIVE account:
+    CC writes `oauthAccount` from it, stamped or not, and a stamped one (a
+    `request-id`) also fills the stored ids. So a pin that cannot swap this
+    route answers a local 503, which CC reads as a failed fetch: a startup
+    refetch then writes nothing, while a /login falls back to the token
+    exchange's ids, which only cswap can clear (T3508). A swap the upstream
+    refuses is never resent on the session's bearer. A cleared pin, or one that IS the live login, keeps
+    relaying: the live bearer's answer is then the pinned identity.
 
-    Each holder is run SEPARATELY (its own instance, its own helpers)
-    rather than merged by inheritance: three of these classes define a
-    `_ca` / `_cfg` / `_ours` helper with different meanings, and a
-    shared MRO would have handed every case just one of them.
-    A failure still names the class its case came from.
-    """
+    The policy route's rule (`TestThePolicyQuestion...`), on the profile
+    route, with that class's helpers."""
+
+    PROFILE = "/api/oauth/profile"
+    CC = "claude-code/2.1.326"
+    h = TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount()
 
     def test_all(self, request, tmp_path_factory):
-        run_cases(
-            [
-                TestStreamingRelay(),
-                TestChunkedRequestBodiesReachUpstream(),
-                TestTheChainsCredentialIsSent(),
-                TestLoopbackChainTrust(),
-                TestLongPollSurvives(),
-                TestAbsoluteFormPassthrough(),
-                TestHealthEndpoint(),
-                TestKeepAlive(),
-                TestWebSocketUpgrade(),
-                TestBlindTunnelIsTraced(),
-                TestBlindTunnelFallsBackWhenChainRefuses(),
-                TestOptimisticConnectIsDetected(),
-                TestTheTrustFileActuallyVerifies(),
-                TestTheKillGateIdentifiesItsTarget(),
-                ],
-            request,
-            tmp_path_factory,
-        )
+        run_cases(self, request, tmp_path_factory)
+
+    def case_a_failed_mint_answers_503_in_every_form_of_the_route(
+            self, certdir, monkeypatch):
+        """Nothing may leave on the session's bearer, bare, with a query, or
+        with a trailing slash. THE CONTROLS, same daemon state: cswap's own
+        oracle (another User-Agent) and another pinned route still fall open."""
+        for path in (self.PROFILE, self.PROFILE + "?x=1", self.PROFILE + "/"):
+            lines = []
+            status, seen = self.h._ask(
+                certdir, self.h._provider(certdir, monkeypatch), path, lines,
+                ua=self.CC)
+            assert status == 503 and seen == [], (
+                f"{path}: a failed mint was relayed as the live account: "
+                f"{status} {seen}")
+            assert any(f"GET {path} refused (503)" in ln
+                       and "account-profile" in ln for ln in lines), lines
+        for path, ua in ((self.PROFILE, "claude-swap/1.0"),
+                         ("/api/oauth/validate", self.CC)):
+            status, seen = self.h._ask(
+                certdir, self.h._provider(certdir, monkeypatch), path, ua=ua)
+            assert status == 200 and seen == ["Bearer session-bearer"], (
+                f"{path} {ua} must still fail open: {status} {seen}")
+
+    def case_a_deferred_mint_answers_503(self, certdir, monkeypatch):
+        """`consume-busy` yields no token and `pin_is_noop()` reads True, but
+        the answer would still be the LIVE account's."""
+        provider = self.h._provider(
+            certdir, monkeypatch, lambda n: "expired", busy=True)
+        status, seen = self.h._ask(certdir, provider, self.PROFILE, ua=self.CC)
+        assert provider.pin_is_noop() is True  # the deferral was real
+        assert status == 503 and seen == [], (status, seen)
+
+    def case_a_cleared_pin_and_the_live_login_still_relay(
+            self, certdir, monkeypatch):
+        """Nothing to swap: the session's own bearer IS the pinned identity."""
+        for name, kw in (("cleared", {"pinned": False}),
+                         ("live login", {"active": "2"})):
+            status, seen = self.h._ask(
+                certdir, self.h._provider(certdir, monkeypatch, **kw),
+                self.PROFILE, ua=self.CC)
+            assert status == 200 and seen == ["Bearer session-bearer"], (
+                f"{name}: {status} {seen}")
+
+    def case_a_minted_token_still_swaps(self, certdir, monkeypatch):
+        """THE CONTROL: the pin answers as the pin."""
+        status, seen = self.h._ask(
+            certdir,
+            self.h._provider(certdir, monkeypatch, lambda n: "pin-token"),
+            self.PROFILE, reject=(), ua=self.CC)
+        assert status == 200 and seen == ["Bearer pin-token"], (status, seen)
+
+    def case_a_pin_token_still_refused_after_the_refetch_answers_503(
+            self, certdir, monkeypatch):
+        """The take-back must not resend the profile question as the live
+        account: `dead` (no rotation) and `rotated` (a refetch refused too),
+        both 401. THE CONTROL, same daemon: another pinned route still
+        resends on the session's own bearer and logs `fell-back`."""
+        for name, token, expect in (
+                ("dead", lambda n: "pin-token", ["Bearer pin-token"]),
+                ("rotated", lambda n: "pin-token" if n == 1 else "fresh",
+                 ["Bearer pin-token", "Bearer fresh"])):
+            provider = self.h._provider(certdir, monkeypatch, token)
+            lines = []
+            status, seen = self.h._ask(
+                certdir, provider, self.PROFILE, lines, ua=self.CC,
+                reject=("pin-token", "fresh"), reject_status=401)
+            assert status == 503 and seen == expect, (
+                f"{name}: the refused pin token was resent as another "
+                f"account, or its 401 relayed: {status} {seen}")
+            assert any(f"GET {self.PROFILE} refused (503)" in ln
+                       for ln in lines), (name, lines)
+            assert not any("fell-back" in ln and "profile" in ln
+                           for ln in lines), (name, lines)
+            assert len([ln for ln in lines if "profile" in ln
+                        and "retried-fresh" not in ln]) == 1, (name, lines)
+            lines.clear()
+            status, seen = self.h._ask(
+                certdir, provider, "/api/oauth/validate", lines, ua=self.CC,
+                reject=("pin-token", "fresh"), reject_status=401)
+            assert status == 200 and seen[-1] == "Bearer session-bearer", (
+                name, status, seen)
+            assert ("swap refused (401) on GET /api/oauth/validate: "
+                    "fell-back") in lines, (name, lines)
+
+    def case_an_absolute_form_failed_or_deferred_mint_answers_503(
+            self, certdir, monkeypatch):
+        """The MITM rule on the path `claude remote-control` uses. THE
+        CONTROLS, same daemon state: cswap's oracle and another pinned route
+        still fall open."""
+        for path in (self.PROFILE, self.PROFILE + "?x=1", self.PROFILE + "/"):
+            lines = []
+            got, seen = self.h._ask_absolute(
+                certdir, self.h._provider(certdir, monkeypatch), path, lines,
+                ua=self.CC)
+            assert got.startswith(b"HTTP/1.1 503") and seen == [], (
+                f"{path}: a failed mint was relayed as the live account: "
+                f"{got[:40]!r} {seen}")
+            assert any(f"GET {path} refused (503)" in ln
+                       and "account-profile" in ln for ln in lines), lines
+        got, seen = self.h._ask_absolute(
+            certdir, self.h._provider(
+                certdir, monkeypatch, lambda n: "expired", busy=True),
+            self.PROFILE, ua=self.CC)
+        assert got.startswith(b"HTTP/1.1 503") and seen == [], (
+            f"a deferred mint was relayed: {got[:40]!r} {seen}")
+        for path, ua in ((self.PROFILE, "claude-swap/1.0"),
+                         ("/api/oauth/validate", self.CC)):
+            got, seen = self.h._ask_absolute(
+                certdir, self.h._provider(certdir, monkeypatch), path, ua=ua)
+            assert got.startswith(b"HTTP/1.1 200") and len(seen) == 1 \
+                and b"Bearer session-bearer" in seen[0], (
+                f"{path} {ua} must still fail open: {got[:40]!r} {seen}")
+
+    def case_an_absolute_form_pin_token_refused_answers_503_without_a_resend(
+            self, certdir, monkeypatch):
+        """Only pin bearers may reach the hop, `dead` and `rotated`, and the
+        refusal is one log line. THE CONTROL, same daemon: another pinned
+        route still resends and logs `fell-back`."""
+        for name, token, expect in (
+                ("dead", lambda n: "pin-token", [b"Bearer pin-token"]),
+                ("rotated", lambda n: "pin-token" if n == 1 else "fresh",
+                 [b"Bearer pin-token", b"Bearer fresh"])):
+            provider = self.h._provider(certdir, monkeypatch, token)
+            lines = []
+            got, seen = self.h._ask_absolute(
+                certdir, provider, self.PROFILE, lines, ua=self.CC,
+                reject=("pin-token", "fresh"), reject_status=401)
+            assert got.startswith(b"HTTP/1.1 503"), (name, got[:40])
+            assert len(seen) == len(expect) and all(
+                e in r for e, r in zip(expect, seen)) and not any(
+                b"session-bearer" in r for r in seen), (
+                f"{name}: the refused pin token was resent as another "
+                f"account: {seen}")
+            assert len([ln for ln in lines if "profile" in ln
+                        and "retried-fresh" not in ln]) == 1, (name, lines)
+            lines.clear()
+            got, seen = self.h._ask_absolute(
+                certdir, provider, "/api/oauth/validate", lines, ua=self.CC,
+                reject=("pin-token", "fresh"), reject_status=401)
+            assert got.startswith(b"HTTP/1.1 200") and (
+                b"Bearer session-bearer" in seen[-1]), (name, got[:40], seen)
+            assert ("swap refused (401) on GET /api/oauth/validate: "
+                    "fell-back") in lines, (name, lines)
+
+    def case_an_absolute_form_cleared_pin_and_live_login_still_relay(
+            self, certdir, monkeypatch):
+        """THE CONTROL: nothing to swap, on this path too."""
+        for name, kw in (("cleared", {"pinned": False}),
+                         ("live login", {"active": "2"})):
+            got, seen = self.h._ask_absolute(
+                certdir, self.h._provider(certdir, monkeypatch, **kw),
+                self.PROFILE, ua=self.CC)
+            assert got.startswith(b"HTTP/1.1 200") and len(seen) == 1 \
+                and b"Bearer session-bearer" in seen[0], (name, got[:40], seen)
+
+    def case_a_profile_503_has_its_own_cooldown_slot(self, certdir):
+        """`_refuse_stalled_mint`'s lines are rate-limited, and the blind-mint
+        one for a bridge create is load-bearing: a profile 503 must swallow
+        neither it nor the policy one, and is itself still limited."""
+        import cswap_pin.proxy as pp
+        from cswap_pin.proxy import PinProxy
+
+        class Tls:
+            def sendall(self, _b):
+                pass
+
+        proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: None)
+        lines = []
+        real_log = pp._log_lifecycle
+        pp._log_lifecycle = lines.append
+        try:
+            for _ in range(2):
+                proxy._refuse_stalled_mint(Tls(), "GET", self.PROFILE, "profile")
+                proxy._refuse_stalled_mint(
+                    Tls(), "GET", self.h.POLICY, "policy")
+                proxy._refuse_stalled_mint(
+                    Tls(), "POST", "/v1/environments/bridge", "blind")
+        finally:
+            pp._log_lifecycle = real_log
+        assert lines == [
+            f"GET {self.PROFILE} refused (503): profile",
+            f"GET {self.h.POLICY} refused (503): policy",
+            "POST /v1/environments/bridge refused (503): blind"], lines
+
+    # T3510: CC 2.1.326 FIXES THE STORED LOGIN IDS FROM THE FIRST PROFILE
+    # ANSWER of a /login (10 s), else from the token exchange's own account;
+    # its one retry writes only `oauthAccount`. A first answer that is a 503
+    # or a timeout therefore records the REAL account and raises the owner
+    # ask, so a pin that holds a usable slot but has no bearer in hand in time
+    # (a slow mint, a busy-slot deferral) answers the last profile the pinned
+    # account itself gave, remembered beside `pin-identity.json`.
+    PIN_UUID = "uuid-pin"
+
+    def _doc(self, uuid=None, email="pin@example.com"):
+        return json.dumps({
+            "account": {"uuid": uuid or self.PIN_UUID, "email": email,
+                        "full_name": "Pin", "display_name": "Pin",
+                        "created_at": "2025-01-01T00:00:00Z"},
+            "organization": {"uuid": "org-pin", "organization_type": "claude_max",
+                             "billing_type": "stripe_subscription",
+                             "rate_limit_tier": "default_claude_max_5x"}},
+            sort_keys=True).encode()
+
+    def _reply(self, raw):
+        return (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"request-id: req_upstream\r\nContent-Length: %d\r\n\r\n"
+                % len(raw) + raw)
+
+    def _seed(self, certdir, uuid=None, remember=True):
+        """The pin's identity memo, and (`remember`) the profile body it
+        answered, which `remember_pin_profile` accepts only for that uuid."""
+        import cswap_pin.proxy as pp
+
+        pp.remember_pin_identity(certdir, {
+            "accountUuid": uuid or self.PIN_UUID,
+            "emailAddress": "pin@example.com"})
+        raw = self._doc(uuid)
+        if remember:
+            assert pp.remember_pin_profile(certdir, raw)
+        return raw
+
+    def _asks(self, certdir, provider, **kw):
+        """The same question both ways in: `{form: (status, body, the reply's
+        header names, bearers the upstream saw)}` for the MITM and the
+        absolute form."""
+        out, got = {}, {}
+        status, seen = self.h._ask(
+            certdir, provider(), self.PROFILE, ua=self.CC, out=out, **kw)
+        got["mitm"] = (status, out["body"], set(out["headers"]), seen)
+        out = {}
+        reply, seen = self.h._ask_absolute(
+            certdir, provider(), self.PROFILE, ua=self.CC, out=out, **kw)
+        names = {ln.split(":")[0].strip().lower()
+                 for ln in out["head"].decode("latin1").split("\r\n")[1:]}
+        got["absolute"] = (
+            int(reply[9:12]), out["body"], names,
+            [re.search(r"Bearer [^\s]+", r.decode("latin1")).group(0)
+             for r in seen])
+        return got
+
+    def case_a_deferred_mint_answers_the_remembered_profile(
+            self, certdir, monkeypatch):
+        """THE DEFERRAL ARM: `pin_is_noop()` reads True and the slot is held,
+        so the answer is the pinned account's own last profile, 200, with no
+        `request-id` (d8e6587) and nothing sent upstream. Logged once each."""
+        raw = self._seed(certdir)
+        lines = []
+        got = self._asks(
+            certdir, lambda: self.h._provider(
+                certdir, monkeypatch, lambda n: "expired", busy=True),
+            lines=lines)
+        for form, (status, body, names, seen) in got.items():
+            assert status == 200 and body == raw and seen == [], (
+                form, status, body[:60], seen)
+            assert "request-id" not in names, (form, names)
+        assert len([ln for ln in lines if "remembered" in ln
+                    and self.PROFILE in ln]) == 2, lines
+
+    def case_a_slow_mint_answers_the_remembered_profile_in_time(
+            self, certdir, monkeypatch):
+        """THE SLOW-MINT ARM: a store read that outlasts the deadline (CC's own
+        first fetch gives up at 10 s, the 45 s lock bound is longer) gets the
+        remembered answer AT the deadline, and the mint goes on unharmed."""
+        import cswap_pin.proxy as pp
+
+        raw = self._seed(certdir)
+        monkeypatch.setattr(pp, "_PROFILE_MINT_WAIT_S", 0.3)
+        release = threading.Event()
+
+        def slow(n):
+            release.wait(30)
+            return "pin-token"
+
+        try:
+            t0 = time.monotonic()
+            got = self._asks(certdir, lambda: self.h._provider(
+                certdir, monkeypatch, slow))
+            took = time.monotonic() - t0
+        finally:
+            release.set()
+            for t in threading.enumerate():
+                if t.name == "pin-profile-mint":
+                    t.join(5)
+        for form, (status, body, _h, seen) in got.items():
+            assert status == 200 and body == raw and seen == [], (
+                form, status, body[:60], seen)
+        assert took < 20, took
+
+    def case_an_earlier_stall_on_the_connection_does_not_refuse_the_memo(
+            self, certdir, monkeypatch):
+        """`mint_stalled()` is per THREAD and the provider runs on its own
+        thread while a body is remembered, so the request thread's flag is
+        whatever an earlier request on the connection left. A stale True must
+        not turn the remembered answer into the stalled-store 503."""
+        import cswap_pin.proxy as pp
+
+        raw = self._seed(certdir)
+        monkeypatch.setattr(pp, "_PROFILE_MINT_WAIT_S", 0.3)
+        release = threading.Event()
+
+        def provider():
+            release.wait(30)
+
+        provider.mint_stalled = lambda: True
+        provider.pin_stands_down = lambda: False
+        provider.pin_is_noop = lambda: False
+        try:
+            got = self._asks(certdir, lambda: provider)
+        finally:
+            release.set()
+            for t in threading.enumerate():
+                if t.name == "pin-profile-mint":
+                    t.join(5)
+        for form, (status, body, _h, seen) in got.items():
+            assert status == 200 and body == raw and seen == [], (
+                form, status, body[:60], seen)
+
+    def case_a_remembered_profile_is_kept_to_the_transient_arms(
+            self, certdir, monkeypatch):
+        """THE GUARDS, each with a servable memo in place or they pass for the
+        wrong reason. No token (a credential that cannot be read): 503. A
+        pinned token refused after the refetch: 503. A cleared pin and the
+        live login: relayed on the session's bearer, the upstream's answer and
+        not the memo. cswap's own oracle: unswapped, even on a deferral."""
+        import cswap_pin.proxy as pp
+
+        raw = self._seed(certdir)
+        live = ["Bearer session-bearer"]
+
+        def cleared():
+            # `cswap pin --clear`: the record goes, and the memo with its body
+            # (a memo left standing reads as a LOST record, bb9e275)
+            pp.save_pin(certdir, None, None)
+            pp.remember_pin_identity(certdir, None)
+            return self.h._provider(certdir, monkeypatch, pinned=False)
+
+        for name, mk, kw, status, seen in (
+                ("no token", lambda: self.h._provider(certdir, monkeypatch),
+                 {}, 503, []),
+                ("cleared", cleared, {}, 200, live),
+                ("live login", lambda: self.h._provider(
+                    certdir, monkeypatch, active="2"), {}, 200, live),
+                ("refused", lambda: self.h._provider(
+                    certdir, monkeypatch, lambda n: "pin-token"),
+                 {"reject_status": 401}, 503, ["Bearer pin-token"])):
+            self._seed(certdir)  # a row before it may have cleared it
+            lines = []
+            for form, got in self._asks(
+                    certdir, mk, lines=lines, **kw).items():
+                assert got[0] == status and got[3] == seen \
+                    and got[1] != raw, (name, form, got[0], got[3], lines)
+        out = {}
+        status, seen = self.h._ask(
+            certdir, self.h._provider(
+                certdir, monkeypatch, lambda n: "expired", busy=True),
+            self.PROFILE, ua="claude-swap/1.0", out=out)
+        assert status == 200 and seen == live and out["body"] != raw, (
+            status, seen)
+
+    def case_a_remembered_profile_of_another_identity_is_never_served(
+            self, certdir, monkeypatch):
+        """Bound to the account it was answered for: a body written for the
+        pin is not served once the pin names another account, and a body for
+        another account than the pin's is not remembered at all."""
+        import cswap_pin.proxy as pp
+
+        self._seed(certdir)
+        pp.remember_pin_identity(certdir, {
+            "accountUuid": "uuid-other", "emailAddress": "other@example.com"})
+        assert pp.remembered_pin_profile(certdir) is None
+        for form, got in self._asks(certdir, lambda: self.h._provider(
+                certdir, monkeypatch, lambda n: "expired", busy=True)).items():
+            assert got[0] == 503 and got[3] == [], (form, got[0], got[3])
+        (certdir / "pin-profile.json").unlink(missing_ok=True)
+        assert pp.remember_pin_profile(certdir, self._doc()) is False
+        assert not (certdir / "pin-profile.json").exists()
+        assert pp.remember_pin_profile(certdir, b"not json") is False
+
+    def case_a_clear_drops_the_remembered_profile(self, certdir):
+        """`remember_pin_identity(certdir, None)` is the clear (and the stale
+        memo's unlink): the body goes with the record, and re-pinning the same
+        account afterwards does not bring it back."""
+        import cswap_pin.proxy as pp
+
+        self._seed(certdir)
+        assert pp.remembered_pin_profile(certdir) == self._doc()
+        pp.remember_pin_identity(certdir, None)
+        assert pp.remembered_pin_profile(certdir) is None
+        assert not (certdir / "pin-profile.json").exists()
+        self._seed(certdir, remember=False)
+        assert pp.remembered_pin_profile(certdir) is None
+
+    def case_a_swapped_profile_answer_is_remembered(self, certdir, monkeypatch):
+        """THE SEED: a 200 the pin's own bearer got is kept whole, asked for
+        plain (a gzip body could not be re-served), on both paths. THE
+        CONTROLS: an unswapped answer (live login), cswap's oracle, a 401 and
+        an answer naming another account are not kept."""
+        import cswap_pin.proxy as pp
+
+        raw = self._doc()
+        for form in ("mitm", "absolute"):
+            self._seed(certdir, remember=False)
+            (certdir / "pin-profile.json").unlink(missing_ok=True)
+            out = {}
+            prov = self.h._provider(certdir, monkeypatch, lambda n: "pin-token")
+            if form == "mitm":
+                self.h._ask(certdir, prov, self.PROFILE, ua=self.CC, out=out,
+                            reject=(), reply=self._reply(raw),
+                            extra_headers={"Accept-Encoding": "gzip"})
+                heads = [h.lower() for h in out["heads"]]
+            else:
+                _r, seen = self.h._ask_absolute(
+                    certdir, prov, self.PROFILE, ua=self.CC, reject=(),
+                    ok=self._reply(raw), accept="gzip")
+                heads = [r.decode("latin1").lower() for r in seen]
+            assert pp.remembered_pin_profile(certdir) == raw, form
+            assert all("accept-encoding: identity" in h
+                       and "gzip" not in h for h in heads), (form, heads)
+        for name, kw, ask in (
+                ("live login", {"active": "2"}, {"ua": self.CC}),
+                ("oracle", {}, {"ua": "claude-swap/1.0"})):
+            (certdir / "pin-profile.json").unlink(missing_ok=True)
+            self.h._ask(certdir, self.h._provider(
+                certdir, monkeypatch, lambda n: "pin-token", **kw),
+                self.PROFILE, reject=(), reply=self._reply(raw), **ask)
+            assert pp.remembered_pin_profile(certdir) is None, name
+        for name, reply, reject in (
+                ("refused", None, ("pin-token",)),
+                ("another account", self._reply(self._doc("uuid-other")), ())):
+            (certdir / "pin-profile.json").unlink(missing_ok=True)
+            self.h._ask(certdir, self.h._provider(
+                certdir, monkeypatch, lambda n: "pin-token"),
+                self.PROFILE, ua=self.CC, reject=reject, reply=reply,
+                reject_status=401)
+            assert pp.remembered_pin_profile(certdir) is None, name
+
+
+class TestTheSettingsFetchAsksAsThePinnedAccount:
+    """CC POLLS `/api/claude_code/settings` HOURLY and writes the answer to
+    the shared `remote-settings.json`. On the live login's bearer, an
+    Enterprise org's settings (`disableBypassPermissionsMode`, `defaultMode`)
+    reached sessions whose work travels as the pin. So it is asked as the pin,
+    and, like the policy question, never answered as another account: a pin
+    that cannot mint, or whose token is refused (401/403), answers a local 503
+    rather than the live login's answer. A 404 on the pin's token is the
+    server's "no settings" (CC then rewrites the file to `{}`), so it is
+    relayed, never taken back. A cleared pin, or one that IS the live login,
+    keeps relaying.
+
+    The policy route's rule (`TestThePolicyQuestion...`), on the settings
+    route, with that class's helpers."""
+
+    SETTINGS = "/api/claude_code/settings"
+    h = TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount()
+
+    def test_all(self, request, tmp_path_factory):
+        run_cases(self, request, tmp_path_factory)
+
+    def case_a_minted_token_swaps_and_the_trace_says_so(
+            self, certdir, monkeypatch):
+        """The session's (other org's) bearer never goes upstream."""
+        trace = certdir / "armed-trace.log"
+        status, seen = self.h._ask(
+            certdir,
+            self.h._provider(certdir, monkeypatch, lambda n: "pin-token"),
+            self.SETTINGS, reject=(), trace=trace)
+        assert status == 200 and seen == ["Bearer pin-token"], (status, seen)
+        assert f"GET {self.SETTINGS} pinned=True swapped=True" in \
+            trace.read_text()
+
+    def case_a_failed_mint_answers_503_and_the_neighbours_fall_open(
+            self, certdir, monkeypatch):
+        """Bare, with a query, with a trailing slash. THE CONTROLS, same
+        daemon state: the path boundary and a sibling still relay."""
+        for path in (self.SETTINGS, self.SETTINGS + "?x=1",
+                     self.SETTINGS + "/"):
+            lines = []
+            status, seen = self.h._ask(
+                certdir, self.h._provider(certdir, monkeypatch), path, lines)
+            assert status == 503 and seen == [], (path, status, seen)
+            assert any(f"GET {path} refused (503)" in ln
+                       and "managed-settings" in ln for ln in lines), lines
+        for path in (self.SETTINGS + "XYZ", "/api/claude_code/other"):
+            status, seen = self.h._ask(
+                certdir, self.h._provider(certdir, monkeypatch), path)
+            assert status == 200 and seen == ["Bearer session-bearer"], (
+                path, status, seen)
+
+    def case_a_refused_pin_token_answers_503_but_a_404_is_relayed(
+            self, certdir, monkeypatch):
+        """401/403 on the pin's token must not be resent as the live login.
+        A 404 is the pinned account's own "no settings": relayed, once."""
+        for code, want in ((403, 503), (401, 503), (404, 404)):
+            status, seen = self.h._ask(
+                certdir,
+                self.h._provider(certdir, monkeypatch, lambda n: "pin-token"),
+                self.SETTINGS, reject_status=code)
+            assert (status, seen) == (want, ["Bearer pin-token"]), (
+                code, status, seen)
+
+    def case_a_cleared_pin_and_the_live_login_still_relay(
+            self, certdir, monkeypatch):
+        for name, kw in (("cleared", {"pinned": False}),
+                         ("live login", {"active": "2"})):
+            status, seen = self.h._ask(
+                certdir, self.h._provider(certdir, monkeypatch, **kw),
+                self.SETTINGS)
+            assert status == 200 and seen == ["Bearer session-bearer"], (
+                name, status, seen)
+
+    def case_an_absolute_form_never_relays_the_session_bearer(
+            self, certdir, monkeypatch):
+        """`claude remote-control`'s path: a failed mint and a refused token
+        are 503 with no session bearer upstream; a 404 is relayed."""
+        got, seen = self.h._ask_absolute(
+            certdir, self.h._provider(certdir, monkeypatch), self.SETTINGS)
+        assert got.startswith(b"HTTP/1.1 503") and seen == [], (got[:40], seen)
+        for code, want in ((403, b"HTTP/1.1 503"), (404, b"HTTP/1.1 404")):
+            got, seen = self.h._ask_absolute(
+                certdir,
+                self.h._provider(certdir, monkeypatch, lambda n: "pin-token"),
+                self.SETTINGS, reject_status=code)
+            assert got.startswith(want) and len(seen) == 1 \
+                and b"Bearer pin-token" in seen[0], (code, got[:40], seen)
+
+    def case_a_settings_503_does_not_silence_a_following_blind_mint_line(
+            self, certdir):
+        """Its own cooldown slot, as the policy and profile routes have."""
+        import cswap_pin.proxy as pp
+        from cswap_pin.proxy import PinProxy
+
+        class Tls:
+            def sendall(self, _b):
+                pass
+
+        proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: None)
+        lines = []
+        real_log = pp._log_lifecycle
+        pp._log_lifecycle = lines.append
+        try:
+            proxy._refuse_stalled_mint(Tls(), "GET", self.SETTINGS, "settings")
+            proxy._refuse_stalled_mint(
+                Tls(), "POST", "/v1/environments/bridge", "blind")
+        finally:
+            pp._log_lifecycle = real_log
+        assert lines == [
+            f"GET {self.SETTINGS} refused (503): settings",
+            "POST /v1/environments/bridge refused (503): blind"], lines
 
 
 class TestAHandoverMidDrainDropsTheClock:
@@ -31751,6 +32365,12 @@ class TestAThirdAccountsSessionIsReachedWithItsOwnersToken:
                 pp._owner_remember(certdir, f"cse_race{t}x{r}", self.OWNER)
 
         ts = [threading.Thread(target=write, args=(t,)) for t in range(threads)]
+        # `_spawn_lock` retries on a fixed `time.sleep(0.1)`, which was 9.7 s of
+        # this case's cost. The writers poll at 5 ms instead (T3572): the same
+        # 120 contended writes, through the same lock, with more races.
+        real_sleep = time.sleep
+        monkeypatch.setattr(time, "sleep", lambda s: real_sleep(
+            0.005 if threading.current_thread() in ts else s))
         for t in ts: t.start()
         for t in ts: t.join()
         got = json.loads((certdir / pp._OWNERS_FILE).read_text())["rows"]
@@ -31829,3 +32449,219 @@ class TestAThirdAccountsSessionIsReachedWithItsOwnersToken:
         finally:
             proxy.stop()
             chain.stop()
+
+
+class TestAClientIsToldItsCreditBillingOnlyWhereItCannotLatch:
+    """T3564, T3565. Claude Code files `anthropic-ratelimit-unified-overage-in-use:
+    true` under the identity it holds and, with no Fable consent stored,
+    latches "credits required" for the whole process: only /login clears it.
+    The pin's job is to move that process between accounts, so a latch set
+    while ANY account served (the identity included) outlives the next switch.
+    The pin relays a `true` to no client, whoever served the reply, EXCEPT on
+    a head where the client's own guard skips the latch (status `rejected`,
+    overage-status `allowed` or `allowed_warning`, claim not
+    `seven_day_overage_included`, all raw): there nothing latches, and the
+    client keeps its overage billing signals. A relayed wall loses the whole
+    family first. `false` and the rest of the head, `status` included, are
+    relayed as before."""
+
+    REPLY = (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+             b"anthropic-ratelimit-unified-status: allowed\r\n"
+             b"anthropic-ratelimit-unified-overage-in-use: true\r\n\r\nhi")
+    OVERAGE = "anthropic-ratelimit-unified-overage-in-use"
+    STATUS = "anthropic-ratelimit-unified-status"
+
+    @pytest.fixture(autouse=True)
+    def _quiet(self, monkeypatch):
+        from cswap_pin import proxy as pp
+
+        monkeypatch.setattr(pp, "_log_lifecycle", lambda *a, **k: None)
+
+    @pytest.fixture
+    def certdir(self, tmp_path):
+        # the follow switch (`settings.json`) sits beside `pin-proxy/`
+        return _make_certdir(_mkdir(tmp_path / "pin-proxy"))
+
+    @staticmethod
+    def _provider(pinned="1", live_login=False):
+        """The pin's provider: it pins slot ``pinned``, which is the live login
+        (the host's own bearer is the identity's) or is not."""
+        def provider():
+            return "PIN-TOKEN"
+        provider.current_target = lambda: (pinned, "a@example.com")
+        provider.pin_stands_down = lambda: live_login
+        return provider
+
+    def _ask(self, certdir, provider, bearer, path="/v1/messages",
+             reply=REPLY, **kw):
+        """One request through a real MITM: (reply headers, bearers the
+        upstream saw)."""
+        from cswap_pin.proxy import PinProxy
+
+        upstream = _FakeUpstream(certdir, reply=reply)
+        proxy = PinProxy(certdir=certdir, pin_token_provider=provider,
+                         upstream=("127.0.0.1", upstream.port))
+        proxy.start()
+        got: dict = {}
+        try:
+            status = _request_through_proxy(
+                proxy.port, certdir / "ca.pem", path, bearer=bearer,
+                headers_out=got, **kw)
+        finally:
+            proxy.stop()
+            upstream.stop()
+        assert status == 200, status
+        return got, upstream.auths_seen
+
+    @pytest.mark.parametrize("live_login", [False, True],
+                             ids=["other-active-slot", "identity-active-slot"])
+    def test_a_plain_reply_loses_it(self, certdir, live_login):
+        got, auths = self._ask(
+            certdir, self._provider(live_login=live_login), "HOST-TOKEN")
+        assert auths == ["Bearer HOST-TOKEN"], auths  # the active slot's own
+        assert self.OVERAGE not in got, got
+        assert got[self.STATUS] == "allowed", got
+
+    def test_a_pinned_swap_loses_it(self, certdir):
+        got, auths = self._ask(certdir, self._provider(), "HOST-TOKEN",
+                               path="/api/oauth/validate")
+        assert auths == ["Bearer PIN-TOKEN"], auths  # served as the identity
+        assert self.OVERAGE not in got, got
+        assert got[self.STATUS] == "allowed", got
+
+    @pytest.mark.parametrize("pinned", ["2", "1"],
+                             ids=["other-slot", "identity-slot"])
+    def test_a_kept_reply_loses_it(self, monkeypatch, certdir, pinned):
+        """The session is kept on slot 1 (`tok-A`) while slot 2 is live."""
+        _A = TestSessionAffinityOnMessages
+        _A._wire(monkeypatch, certdir)
+        _A._seed("S", "tok-A")
+        got, auths = self._ask(
+            certdir, self._provider(pinned=pinned), "tok-B", body=_A.BODY,
+            extra_headers={"x-claude-code-session-id": "S"})
+        assert auths == ["Bearer tok-A"], auths
+        assert self.OVERAGE not in got, got
+        assert got[self.STATUS] == "allowed", got
+
+    def test_a_followed_reply_loses_it(self, monkeypatch, certdir):
+        TestInferenceFollows._arm(monkeypatch, certdir)
+        got, auths = self._ask(certdir, self._provider(), "HOST-TOKEN",
+                               ua=_DESKTOP_UA)
+        assert auths == ["Bearer ACTIVE"], auths  # the follow's bearer
+        assert self.OVERAGE not in got, got
+        assert got[self.STATUS] == "allowed", got
+
+    def test_an_absolute_form_reply_loses_it(self, certdir):
+        """`_plain_relay` runs the same relay: its head is cleaned too."""
+        from cswap_pin.proxy import PinProxy, write_upstream_hint
+
+        chain = _RecordingChain(lambda req: self.REPLY)
+        proxy = None
+        try:
+            write_upstream_hint(certdir, f"http://127.0.0.1:{chain.port}")
+            proxy = PinProxy(certdir=certdir, pin_token_provider=self._provider(),
+                             rediscover_chain=True)
+            proxy.start()
+            c = socket.create_connection(("127.0.0.1", proxy.port), timeout=10)
+            try:
+                c.sendall(b"GET https://api.anthropic.com/v1/messages HTTP/1.1\r\n"
+                          b"Host: api.anthropic.com\r\n"
+                          b"Authorization: Bearer HOST-TOKEN\r\n\r\n")
+                got = b""
+                while b"\r\n\r\n" not in got:
+                    d = c.recv(4096)
+                    if not d:
+                        break
+                    got += d
+            finally:
+                c.close()
+        finally:
+            if proxy:
+                proxy.stop()
+            chain.stop()
+        head = got.decode().lower()
+        assert head.startswith("http/1.1 200"), got
+        assert self.OVERAGE not in head, got
+        assert f"{self.STATUS}: allowed" in head, got
+
+    def test_a_false_value_is_relayed(self, certdir):
+        got, _ = self._ask(certdir, self._provider(), "HOST-TOKEN",
+                           reply=self.REPLY.replace(b": true", b": false"))
+        assert got[self.OVERAGE] == "false", got
+        assert got[self.STATUS] == "allowed", got
+
+    @staticmethod
+    def _head(status="rejected", overage="allowed", claim="five_hour",
+              inuse="true"):
+        """The four headers the client's latch guard reads; ``None`` omits
+        one. The defaults are the guard's own skip condition."""
+        heads = {"status": status, "overage-status": overage,
+                 "representative-claim": claim, "overage-in-use": inuse}
+        return b"".join(f"anthropic-ratelimit-unified-{k}: {v}\r\n".encode()
+                        for k, v in heads.items() if v is not None)
+
+    def _reply(self, **kw):
+        return (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                + self._head(**kw) + b"\r\nhi")
+
+    @pytest.mark.parametrize("overage", ["allowed", "allowed_warning"])
+    def test_a_reply_the_client_cannot_latch_on_keeps_it(self, certdir, overage):
+        got, _ = self._ask(certdir, self._provider(), "HOST-TOKEN",
+                           reply=self._reply(overage=overage))
+        assert got[self.OVERAGE] == "true", got
+        assert got[self.STATUS] == "rejected", got
+
+    def test_the_guarded_claim_still_loses_it(self, certdir):
+        got, _ = self._ask(
+            certdir, self._provider(), "HOST-TOKEN",
+            reply=self._reply(claim="seven_day_overage_included"))
+        assert self.OVERAGE not in got, got
+        assert got[self.STATUS] == "rejected", got
+
+    def test_a_relayed_wall_loses_it_with_the_whole_family(self, monkeypatch):
+        """The wall strip runs first: a 429 the pin could not convert loses
+        every `anthropic-ratelimit-` header, a `true` the guard would skip
+        included."""
+        _W = TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount
+        _W._wire(monkeypatch, switched=False)
+        relay = type("W", (_W,), {
+            "UNIFIED_STATUS": b"anthropic-ratelimit-unified-status: rejected",
+        })._relay
+        got = relay(extra_headers=self._head(status=None))
+        assert got.startswith(b"HTTP/1.1 429"), got[:60]
+        assert b"anthropic-ratelimit" not in got.lower(), got
+
+    @pytest.mark.parametrize("kw, cannot_latch", [
+        ({}, True),
+        ({"overage": "allowed_warning"}, True),
+        ({"claim": None}, True),
+        ({"claim": "overage"}, True),
+        ({"claim": "Seven_Day_Overage_Included"}, True),  # raw, case-sensitive
+        ({"status": "allowed"}, False),
+        ({"status": "Rejected"}, False),
+        ({"status": None}, False),
+        ({"overage": "rejected"}, False),
+        ({"overage": "Allowed"}, False),
+        ({"overage": None}, False),
+        ({"claim": "seven_day_overage_included"}, False),
+    ])
+    def test_the_clients_latch_guard_truth_table(self, kw, cannot_latch):
+        from cswap_pin.proxy import _overage_in_use_cannot_latch
+
+        lines = [b"HTTP/1.1 200 OK", *self._head(**kw).split(b"\r\n")]
+        assert _overage_in_use_cannot_latch(lines) is cannot_latch
+
+    def test_names_fold_case_values_strip_and_a_duplicate_fails_closed(self):
+        from cswap_pin.proxy import _overage_in_use_cannot_latch as f
+
+        lines = [b"HTTP/1.1 200 OK",
+                 b"Anthropic-RateLimit-Unified-Status:  rejected ",
+                 b"ANTHROPIC-RATELIMIT-UNIFIED-OVERAGE-STATUS:allowed",
+                 b"anthropic-ratelimit-unified-representative-claim: five_hour"]
+        assert f(lines) is True
+        # a second copy of any guard header may be the one the client reads
+        for dup in (b"anthropic-ratelimit-unified-status: rejected",
+                    b"anthropic-ratelimit-unified-overage-status: allowed",
+                    b"anthropic-ratelimit-unified-representative-claim: "
+                    b"seven_day_overage_included"):
+            assert f(lines + [dup]) is False, dup
