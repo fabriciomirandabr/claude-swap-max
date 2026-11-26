@@ -79,6 +79,14 @@ TARGET_SLOT_CREDS = json.dumps({
     }
 })
 
+ROTATED_BY_CLAUDE_CREDS = json.dumps({
+    "claudeAiOauth": {
+        "accessToken": "sk-rotated-by-claude",
+        "refreshToken": "rt-rotated-by-claude",
+        "expiresAt": 9999999999000,
+    }
+})
+
 
 def _keychain(mapping: dict[str, str], seen: list[str]):
     """A fake Keychain: only the listed services exist, and record every probe.
@@ -208,7 +216,9 @@ class TestActiveReadStaysOnOneProfile:
         """Setting ``CLAUDE_CONFIG_DIR`` to the default profile explicitly is not
         a custom profile. Claude hashes the exported string, so the hashed name
         is tried first, but a user who has always used the default profile may
-        only have the unsuffixed item — so that fallback must remain."""
+        only have the unsuffixed item — so that fallback must remain. It is the
+        last thing asked: this environment's own item and a managed key come
+        first."""
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
         default = tmp_path / ".claude"
         default.mkdir()
@@ -225,6 +235,7 @@ class TestActiveReadStaysOnOneProfile:
         assert store._read_active_credentials().value == DEFAULT_PROFILE_CREDS
         assert seen == [
             keychain_service_name(str(default)),
+            CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
             CLAUDE_CODE_KEYCHAIN_SERVICE,
         ]
 
@@ -355,6 +366,245 @@ class TestActiveWriteStaysOnOneProfile:
         assert store._last_active_credentials_backend == "keychain"
         assert not (tmp_path / ".claude" / ".credentials.json").exists()
 
+    def test_the_same_store_follows_claudes_rotation_after_the_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_real_keychain
+    ):
+        """Claude puts its first rotation back in the profile's Keychain item,
+        so a long-running process has to read that item again after its own
+        write. The seed is left in place here: claude removes it when it
+        migrates, but the read must not depend on that."""
+        custom = tmp_path / "custom-profile"
+        custom.mkdir()
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
+        monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
+
+        account = macos_keychain.keychain_account_name()
+        hashed = keychain_service_name(str(custom))
+        block_real_keychain.data[(hashed, account)] = CUSTOM_PROFILE_CREDS
+
+        store = CredentialStore(_Host(tmp_path / "backups"))
+        store._write_credentials(TARGET_SLOT_CREDS)
+        assert store._read_credentials() == TARGET_SLOT_CREDS
+
+        block_real_keychain.data[(hashed, account)] = ROTATED_BY_CLAUDE_CREDS
+
+        assert store._read_credentials() == ROTATED_BY_CLAUDE_CREDS
+
+    def test_a_clean_custom_profile_write_keeps_backups_in_the_keychain(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_real_keychain
+    ):
+        """The file route is a choice here, with the Keychain answering, so it
+        must not move this process's backup writes to ``.enc`` files."""
+        custom = tmp_path / "custom-profile"
+        custom.mkdir()
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
+        monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
+
+        account = macos_keychain.keychain_account_name()
+        block_real_keychain.data[
+            (keychain_service_name(str(custom)), account)
+        ] = CUSTOM_PROFILE_CREDS
+
+        store = CredentialStore(_Host(tmp_path / "backups"))
+        store._write_credentials(TARGET_SLOT_CREDS)
+
+        assert store._use_keychain() is True
+        assert store._uses_file_backup_backend() is False
+        assert store._residual_verdict is None
+
+    def test_a_failed_delete_under_a_custom_profile_still_pins_file_mode(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_real_keychain
+    ):
+        """An item that could not be cleared still shadows the seed for claude,
+        so the write must keep the pin and report the read as degraded."""
+        custom = tmp_path / "custom-profile"
+        custom.mkdir()
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
+        monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
+
+        account = macos_keychain.keychain_account_name()
+        hashed = keychain_service_name(str(custom))
+        block_real_keychain.data[(hashed, account)] = CUSTOM_PROFILE_CREDS
+
+        def locked(service: str, account: str) -> None:
+            raise macos_keychain.KeychainError("keychain is locked")
+
+        monkeypatch.setattr("claude_swap.macos_keychain.delete_password", locked)
+
+        store = CredentialStore(_Host(tmp_path / "backups"))
+        store._write_credentials(TARGET_SLOT_CREDS)
+
+        assert (hashed, account) in block_real_keychain.data
+        assert store._use_keychain() is False
+        assert store._residual_verdict is False
+        assert store._keychain_unreadable
+        assert store._uses_file_backup_backend()
+        active = store._read_active_credentials()
+        assert active.value == TARGET_SLOT_CREDS
+        assert active.degraded is True
+
+
+    def test_a_secure_storage_override_gets_the_seed_claude_reads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_real_keychain
+    ):
+        """With ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` naming another directory,
+        claude (2.1.322) reads both the Keychain item and the plaintext file
+        from it. Clearing that item while seeding ``CLAUDE_CONFIG_DIR`` would
+        leave the environment logged out, with the credential in a profile
+        nobody asked to change."""
+        custom = tmp_path / "custom-profile"
+        custom.mkdir()
+        secure = tmp_path / "secure-profile"
+        secure.mkdir()
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(secure))
+
+        account = macos_keychain.keychain_account_name()
+        secure_item = (keychain_service_name(str(secure)), account)
+        custom_item = (keychain_service_name(str(custom)), account)
+        default_item = (CLAUDE_CODE_KEYCHAIN_SERVICE, account)
+        block_real_keychain.data[secure_item] = SECURE_PROFILE_CREDS
+        block_real_keychain.data[custom_item] = CUSTOM_PROFILE_CREDS
+        block_real_keychain.data[default_item] = DEFAULT_PROFILE_CREDS
+
+        store = CredentialStore(_Host(tmp_path / "backups"))
+        store._write_credentials(TARGET_SLOT_CREDS)
+
+        seed = secure / ".credentials.json"
+        assert seed.read_text(encoding="utf-8") == TARGET_SLOT_CREDS
+        assert not (custom / ".credentials.json").exists()
+        assert secure_item not in block_real_keychain.data
+        assert block_real_keychain.data[custom_item] == CUSTOM_PROFILE_CREDS
+        assert block_real_keychain.data[default_item] == DEFAULT_PROFILE_CREDS
+        assert store._read_credentials() == TARGET_SLOT_CREDS
+
+
+class TestExplicitDefaultProfileKeepsTheOtherLogin:
+    """``CLAUDE_CONFIG_DIR`` naming ``~/.claude`` puts two Keychain items in play.
+
+    Claude hashes the exported value, so it reads the hashed item with the
+    variable set and the unsuffixed one without it. The two can hold different
+    logins. Only the hashed one belongs to this environment: it is the one the
+    switch reads and backs up, so it is the only one the switch may remove.
+    """
+
+    API_KEY = "sk-ant-api03-" + "k" * 40
+
+    def _two_logins(self, tmp_path: Path, monkeypatch, keychain):
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+        default = tmp_path / ".claude"
+        default.mkdir(exist_ok=True)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default))
+        monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
+        account = macos_keychain.keychain_account_name()
+        hashed = (keychain_service_name(str(default)), account)
+        unsuffixed = (CLAUDE_CODE_KEYCHAIN_SERVICE, account)
+        keychain.data[hashed] = CUSTOM_PROFILE_CREDS
+        keychain.data[unsuffixed] = DEFAULT_PROFILE_CREDS
+        return default, hashed, unsuffixed
+
+    def test_an_oauth_switch_leaves_the_other_login_in_place(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_real_keychain
+    ):
+        """The outgoing backup holds the hashed login only, so the unsuffixed
+        one has no copy anywhere and must survive the switch."""
+        default, hashed, unsuffixed = self._two_logins(
+            tmp_path, monkeypatch, block_real_keychain
+        )
+
+        store = CredentialStore(_Host(tmp_path / "backups"))
+        assert store._read_credentials() == CUSTOM_PROFILE_CREDS
+        store._write_credentials(TARGET_SLOT_CREDS)
+
+        assert block_real_keychain.data.get(unsuffixed) == DEFAULT_PROFILE_CREDS
+        assert hashed not in block_real_keychain.data
+        seed = default / ".credentials.json"
+        assert seed.read_text(encoding="utf-8") == TARGET_SLOT_CREDS
+        assert store._read_credentials() == TARGET_SLOT_CREDS
+
+    def test_a_new_process_reads_the_switched_login_not_the_other_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_real_keychain
+    ):
+        """Nothing about the result may live in the process that switched: the
+        next cswap command starts with no memory of it."""
+        self._two_logins(tmp_path, monkeypatch, block_real_keychain)
+        CredentialStore(_Host(tmp_path / "backups"))._write_credentials(
+            TARGET_SLOT_CREDS
+        )
+
+        fresh = CredentialStore(_Host(tmp_path / "backups"))
+        assert fresh._read_credentials() == TARGET_SLOT_CREDS
+
+    def test_an_api_key_switch_leaves_the_other_login_in_place(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_real_keychain
+    ):
+        """Activating a key clears this environment's OAuth login, which is the
+        hashed item and the file, not the login of a claude started without
+        the variable."""
+        default, hashed, unsuffixed = self._two_logins(
+            tmp_path, monkeypatch, block_real_keychain
+        )
+
+        store = CredentialStore(_Host(tmp_path / "backups"))
+        store._write_credentials(self.API_KEY)
+
+        assert block_real_keychain.data.get(unsuffixed) == DEFAULT_PROFILE_CREDS
+        assert hashed not in block_real_keychain.data
+        assert not (default / ".credentials.json").exists()
+        assert store._read_credentials() == self.API_KEY
+        fresh = CredentialStore(_Host(tmp_path / "backups"))
+        assert fresh._read_credentials() == self.API_KEY
+
+    def test_a_login_only_in_the_unsuffixed_item_is_still_read_and_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_real_keychain
+    ):
+        """A user who has never logged in with the variable set has only the
+        unsuffixed item. It is read as before, and a switch seeds this
+        environment without taking it away from a claude started without the
+        variable."""
+        default, hashed, unsuffixed = self._two_logins(
+            tmp_path, monkeypatch, block_real_keychain
+        )
+        del block_real_keychain.data[hashed]
+
+        store = CredentialStore(_Host(tmp_path / "backups"))
+        assert store._read_credentials() == DEFAULT_PROFILE_CREDS
+        store._write_credentials(TARGET_SLOT_CREDS)
+
+        assert block_real_keychain.data.get(unsuffixed) == DEFAULT_PROFILE_CREDS
+        assert store._read_credentials() == TARGET_SLOT_CREDS
+        fresh = CredentialStore(_Host(tmp_path / "backups"))
+        assert fresh._read_credentials() == TARGET_SLOT_CREDS
+
+
+    def test_a_failed_key_lookup_does_not_report_an_empty_login(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_real_keychain
+    ):
+        """The managed key is looked up before the unsuffixed login. When that
+        lookup fails the Keychain stops being asked, so the login behind it was
+        never looked for: that is an unreadable Keychain, and reporting an
+        empty slot would send the user to a re-login that cannot help."""
+        default, hashed, unsuffixed = self._two_logins(
+            tmp_path, monkeypatch, block_real_keychain
+        )
+        del block_real_keychain.data[hashed]
+        answering = macos_keychain.get_password
+
+        def managed_item_times_out(service: str, account: str):
+            if service == CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE:
+                raise macos_keychain.KeychainError("keychain did not answer")
+            return answering(service, account)
+
+        monkeypatch.setattr(
+            "claude_swap.macos_keychain.get_password", managed_item_times_out
+        )
+
+        active = CredentialStore(_Host(tmp_path / "backups"))._read_active_credentials()
+
+        assert active.value == ""
+        assert active.keychain_unavailable is True
+        assert active.degraded is True
+
 
 class TestCustomProfileFileSeedDoesNotMoveTheBackupBackend:
     """Seeding a custom profile's file is the profile's choice, not a Keychain
@@ -369,11 +619,11 @@ class TestCustomProfileFileSeedDoesNotMoveTheBackupBackend:
         monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
 
         account = macos_keychain.keychain_account_name()
-        hashed = keychain_service_name(str(custom))
-        block_real_keychain.data[(hashed, account)] = CUSTOM_PROFILE_CREDS
+        block_real_keychain.data[
+            (keychain_service_name(str(custom)), account)
+        ] = CUSTOM_PROFILE_CREDS
 
-        host = _Host(tmp_path / "backups")
-        store = CredentialStore(host)
+        store = CredentialStore(_Host(tmp_path / "backups"))
         store._write_credentials(TARGET_SLOT_CREDS)
 
         assert (custom / ".credentials.json").read_text(
@@ -391,54 +641,6 @@ class TestCustomProfileFileSeedDoesNotMoveTheBackupBackend:
             ]
             == CUSTOM_PROFILE_CREDS
         )
-
-    def test_the_active_read_returns_the_seed_after_a_custom_profile_write(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_real_keychain
-    ):
-        custom = tmp_path / "custom-profile"
-        custom.mkdir()
-        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
-        monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
-
-        account = macos_keychain.keychain_account_name()
-        block_real_keychain.data[
-            (keychain_service_name(str(custom)), account)
-        ] = CUSTOM_PROFILE_CREDS
-
-        store = CredentialStore(_Host(tmp_path / "backups"))
-        store._write_credentials(TARGET_SLOT_CREDS)
-
-        result = store._read_active_credentials()
-        assert result.value == TARGET_SLOT_CREDS
-        assert not result.degraded
-
-    def test_a_failed_delete_of_the_profile_item_is_a_keychain_failure(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_real_keychain
-    ):
-        """The profile's own item survives and claude reads it before the seed,
-        so the file is not the authority. That is a Keychain op that failed:
-        routing drops to file mode and the active read is degraded."""
-        custom = tmp_path / "custom-profile"
-        custom.mkdir()
-        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
-        monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
-
-        account = macos_keychain.keychain_account_name()
-        hashed = keychain_service_name(str(custom))
-        block_real_keychain.data[(hashed, account)] = CUSTOM_PROFILE_CREDS
-
-        def failing_delete(service: str, account: str) -> None:
-            raise macos_keychain.KeychainError("locked")
-
-        monkeypatch.setattr(macos_keychain, "delete_password", failing_delete)
-
-        store = CredentialStore(_Host(tmp_path / "backups"))
-        store._write_credentials(TARGET_SLOT_CREDS)
-
-        assert (hashed, account) in block_real_keychain.data
-        assert store._keychain_unreadable
-        assert store._uses_file_backup_backend()
-        assert store._read_active_credentials().degraded
 
 
 class TestSecureStorageOverride:

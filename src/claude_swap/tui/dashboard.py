@@ -272,7 +272,7 @@ class DashboardScreen(Screen):
         snap = self.app.snapshot
         entries: MenuEntries = [
             (
-                f"{acc.number}  {self._identity_label(acc, with_org=True)}",
+                f"{acc.number}  {self._identity_label(acc, with_org=self.app.tag_shown(acc))}",
                 f"remove:{acc.number}",
             )
             for acc in (snap.accounts if snap else ())

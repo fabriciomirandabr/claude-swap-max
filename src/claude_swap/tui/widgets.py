@@ -279,7 +279,11 @@ def _policy_badges(acc: AccountSnapshot, gap: str) -> list[str]:
 
 
 def _append_identity(
-    text: Text, acc: AccountSnapshot, palette: Palette, show_email: bool
+    text: Text,
+    acc: AccountSnapshot,
+    palette: Palette,
+    show_email: bool,
+    show_tag: bool = True,
 ) -> None:
     name, mail, org = account_parts(
         acc.alias, acc.email, acc.display_tag, show_email=show_email
@@ -290,7 +294,7 @@ def _append_identity(
             text.append(f" ({mail})", style=palette.foreground)
     elif mail:
         text.append(mail, style=palette.foreground)
-    if org:
+    if org and show_tag:
         text.append(f"  [{org}]", style=palette.muted)
 
 
@@ -304,6 +308,7 @@ def account_card_text(
     palette: Palette = Palette.DARK,
     cloud_pinned: bool = False,
     show_email: bool = True,
+    show_tag: bool = True,
     login: str | None = "full",
 ) -> Text:
     """The full account card: header line + per-window bar rows. Each row's
@@ -321,7 +326,7 @@ def account_card_text(
 
     text = Text()
     text.append(f"{acc.number:>2}  ", style=f"bold {palette.foreground}")
-    _append_identity(text, acc, palette, show_email)
+    _append_identity(text, acc, palette, show_email, show_tag)
     if acc.is_active:
         text.append("   ● active", style=f"bold {palette.accent}")
     if cloud_pinned:
@@ -431,6 +436,7 @@ def mini_account_text(
     cloud_pinned: bool = False,
     show_email: bool = True,
     login: str | None = "full",
+    show_tag: bool = True,
 ) -> Text:
     """One minimized line for an inactive account.
 
@@ -442,7 +448,7 @@ def mini_account_text(
     """
     text = Text(no_wrap=True, overflow="ellipsis")
     text.append(f"{acc.number:>2}  ", style=f"bold {palette.muted}")
-    _append_identity(text, acc, palette, show_email)
+    _append_identity(text, acc, palette, show_email, show_tag)
     if cloud_pinned:
         # Labelled, like the full card: a bare glyph sitting between the
         # org tag and the usage figures read as decoration, not as a state.
@@ -566,6 +572,7 @@ class AccountsPanel(Static):
                             self._pinned_identity, acc.email, acc.org_uuid
                         ),
                         show_email=app.show_email,
+                        show_tag=app.tag_shown(acc),
                     )
                     for acc in inactive
                 ],
@@ -583,6 +590,7 @@ class AccountsPanel(Static):
                         weekly_threshold=app.weekly_threshold_pct, now=now,
                         palette=palette, cloud_pinned=pinned,
                         show_email=app.show_email,
+                        show_tag=app.tag_shown(acc),
                     )
                 )
             elif self._show_minis:
@@ -636,6 +644,7 @@ class AccountCard(Static):
             palette=Palette.from_theme(self.app.current_theme),
             cloud_pinned=self._cloud_pinned,
             show_email=self.app.show_email,
+            show_tag=self.app.tag_shown(self._acc),
         )
 
 

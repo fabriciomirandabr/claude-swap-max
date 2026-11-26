@@ -86,6 +86,11 @@ def _active_oauth_keychain_services() -> list[str]:
     only store claude will read for this environment, so a miss means claude
     sees a logged-out profile and reaching into another store would report a
     credential claude is not using.
+
+    The first name is the item claude reads for this environment, and the only
+    one cswap deletes. A second name is a read-only fallback: claude started
+    without the variable keeps its own login there, which a switch in this
+    environment has neither backed up nor been asked to change.
     """
     # Local import: session imports from this module, so a top-level import
     # would close the cycle. _read_capture_credentials does the same.
@@ -124,21 +129,6 @@ def _active_store_is_the_default_secure_store() -> bool:
     neither claude nor our own read looks first.
     """
     return _active_oauth_keychain_services()[0] == CLAUDE_CODE_KEYCHAIN_SERVICE
-
-
-def _active_credentials_file() -> Path:
-    """Plaintext ``.credentials.json`` of the store the active OAuth item is in.
-
-    A defined, non-empty ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` names the only
-    secure store claude reads, so its file is ``<that dir>/.credentials.json``,
-    the same criterion :func:`_active_oauth_keychain_services` applies to the
-    Keychain item. Otherwise the file follows ``CLAUDE_CONFIG_DIR``
-    (``get_credentials_path``).
-    """
-    secure_env = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
-    if secure_env:
-        return Path(secure_env) / ".credentials.json"
-    return get_credentials_path()
 
 
 # Service name for per-account backup credentials now managed via the ``security``
@@ -267,13 +257,17 @@ def _credential_object(credentials: str | None) -> dict | None:
 # re-enrolled on every login) or unknown — stays with the target slot: a
 # stale restore of an unlisted shared field merely re-prompts for auth,
 # while carrying a live account-bound field across a switch would present
-# one account's credential under another.
+# one account's credential under another. keychainOverflow (Claude Code
+# 2.1.331+) points at a machine-level Keychain item cswap never swaps. It
+# follows the machine only while it holds nothing but slot and key; otherwise
+# the target slot's own pointer is kept as stored.
 SHARED_CREDENTIAL_KEYS = frozenset({
     "mcpOAuth",
     "mcpOAuthClientConfig",
     "mcpXaaIdp",
     "mcpXaaIdpConfig",
     "pluginSecrets",
+    "keychainOverflow",
 })
 
 # Account-scoped siblings cswap knows about, named so the unrecognized-key
@@ -321,7 +315,10 @@ def merge_shared_credential_fields(
     The allowlisted keys are wholly live-owned, presence and absence alike:
     the target's copies are discarded and ``shared_fields`` supplies the
     current generation, so a shared key the machine no longer holds is not
-    resurrected from the slot's snapshot. All other target fields pass
+    resurrected from the slot's snapshot. The exception is a
+    ``keychainOverflow`` pointer on either side that carries more than
+    ``slot`` and ``key`` (or is not a dict): the target's own pointer, or
+    none, is kept as stored. All other target fields pass
     through untouched. Returns ``target_credentials`` unchanged when it is
     not a JSON credential object carrying a Claude login (managed API keys
     and opaque legacy shapes stay activatable verbatim).
@@ -336,6 +333,17 @@ def merge_shared_credential_fields(
         if key not in SHARED_CREDENTIAL_KEYS
     }
     composed.update(shared_fields)
+    pointers = (
+        shared_fields.get("keychainOverflow", {}),
+        target.get("keychainOverflow", {}),
+    )
+    if any(
+        not isinstance(p, dict) or not p.keys() <= {"slot", "key"}
+        for p in pointers
+    ):
+        composed.pop("keychainOverflow", None)
+        if "keychainOverflow" in target:
+            composed["keychainOverflow"] = target["keychainOverflow"]
     return json.dumps(composed)
 
 
@@ -578,7 +586,7 @@ class CredentialStore:
             if self._keychain_disabled_until:
                 return  # a later failure re-armed the cooldown; let it run
             try:
-                cred_file = _active_credentials_file()
+                cred_file = get_credentials_path()
                 if cred_file.exists() and cred_file.stat().st_size > 0:
                     return
             except OSError:
@@ -662,22 +670,28 @@ class CredentialStore:
         return self._read_active_credentials().value
 
     def _read_active_oauth_keychain(self) -> tuple[str | None, bool]:
-        """Read the active profile's OAuth Keychain item(s).
+        """Read the OAuth Keychain item claude reads for this environment.
 
-        Reads the item(s) :func:`_active_oauth_keychain_services` resolves for
-        the current environment, in order, stopping at the first hit. Only the
-        explicit-``CLAUDE_CONFIG_DIR``-names-the-default-profile case yields
-        more than one; see that function for why.
+        That is the first name :func:`_active_oauth_keychain_services` resolves.
 
-        Returns ``(value, failed)`` exactly as before: ``value`` is the
-        credential string, or ``None`` when every item was absent (rc-44) or the
-        Keychain was unreadable. ``failed`` is True only for unreadable.
-
-        An unreadable Keychain stops the walk. It is a property of the Keychain,
-        not of the item, so a second service name cannot fare better — and
-        ``_kc_call`` has already flipped routing to file mode by then.
+        Returns ``(value, failed)``: ``value`` is the credential string, or
+        ``None`` when the item was absent (rc-44) or the Keychain was
+        unreadable. ``failed`` is True only for unreadable.
         """
-        for service in _active_oauth_keychain_services():
+        value, failed = self._read_one_oauth_keychain(
+            _active_oauth_keychain_services()[0]
+        )
+        return (value or None), failed
+
+    def _read_fallback_oauth_keychain(self) -> tuple[str | None, bool]:
+        """Read the fallback OAuth Keychain item, when this environment has one.
+
+        Only an explicit ``CLAUDE_CONFIG_DIR`` naming the default profile has
+        one: the unsuffixed item, for a user who has never logged in with the
+        variable set. See :func:`_active_oauth_keychain_services`. Returns
+        ``(value, failed)`` as :meth:`_read_active_oauth_keychain` does.
+        """
+        for service in _active_oauth_keychain_services()[1:]:
             value, failed = self._read_one_oauth_keychain(service)
             if value:
                 return value, False
@@ -728,6 +742,10 @@ class CredentialStore:
         raw ``sk-ant-…`` string — callers distinguish it via ``looks_like_api_key``.
         Non-mutating.
 
+        One environment has a last step after those: with ``CLAUDE_CONFIG_DIR``
+        naming the default profile, the unsuffixed OAuth item is read when
+        nothing else answered (see :func:`_active_oauth_keychain_services`).
+
         Reports ``keychain_unavailable`` when the OAuth Keychain read failed and
         nothing else covered it, so the display layer can say "keychain unavailable"
         rather than "no credentials" for a merely-unreadable slot — which would
@@ -756,7 +774,8 @@ class CredentialStore:
         # derivation (pinned against its source) and the delete, session-read
         # and capture paths already depend on it.
         self._lift_pin_if_oauth_file_gone()
-        if self._use_keychain():
+        keychain_asked = self._use_keychain()
+        if keychain_asked:
             val, keychain_failed = self._read_active_oauth_keychain()
             # THIS read's own verdict, kept so a later success on some OTHER
             # item cannot erase it. Sticky until this read succeeds again,
@@ -779,7 +798,7 @@ class CredentialStore:
         # After a FAILED keychain read this file may hold a stale generation
         # (CC writes rotations keychain-only on macOS) — the flag travels as
         # ``degraded`` so consume paths refuse these bytes.
-        cred_file = _active_credentials_file()
+        cred_file = get_credentials_path()
         if cred_file.exists():
             try:
                 text = cred_file.read_text(encoding="utf-8")
@@ -797,6 +816,28 @@ class CredentialStore:
         key = self._read_managed_key()
         if key:
             return ActiveCredentials(key, False, keychain_failed)
+
+        # 4. The fallback OAuth Keychain item, only when nothing above answered.
+        # Claude with the variable set reads its own item and then the file,
+        # never this one, so a seed or a key that a switch just wrote for this
+        # environment has to win over it. An unreadable Keychain is a property
+        # of the Keychain, so a failed read is not retried under a second name.
+        if (
+            keychain_asked
+            and not keychain_failed
+            and len(_active_oauth_keychain_services()) > 1
+        ):
+            if self._use_keychain():
+                val, keychain_failed = self._read_fallback_oauth_keychain()
+            else:
+                # The Keychain answered for this environment's own item and has
+                # stopped since: the managed-key lookup above failed. The
+                # fallback item was never asked, so finding nothing is an
+                # unreadable Keychain, not an empty slot.
+                val, keychain_failed = None, True
+            self._active_read_failed = keychain_failed
+            if val:
+                return ActiveCredentials(val, False)
         # Nothing anywhere. Flag a failed-and-uncovered OAuth Keychain read so the
         # UI distinguishes it from a real empty slot.
         return ActiveCredentials("", keychain_failed, keychain_failed)
@@ -888,7 +929,7 @@ class CredentialStore:
 
     def _write_active_credentials_file(self, credentials: str) -> None:
         """Atomically write Claude Code's plaintext active-credentials file."""
-        cred_file = _active_credentials_file()
+        cred_file = get_credentials_path()
         cred_file.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(cred_file, credentials)
 
@@ -900,13 +941,15 @@ class CredentialStore:
         resurrect it (#30337). Best-effort: when the Keychain is down the delete
         can't run, which is the documented recovery residual.
 
-        Clears the item(s) :func:`_active_oauth_keychain_services` resolves, the
-        same set the read walks, so the item that shadows the seed is removed.
-        That set is the profile's hashed item, plus the unsuffixed one when an
-        explicit ``CLAUDE_CONFIG_DIR`` names the default profile; under any
-        other profile the default profile's item is left alone. Deleting a
-        hashed item is sanctioned where authoring one is not:
-        ``session.delete_macos_keychain_entry`` retires one before every reseed.
+        Clears the first item :func:`_active_oauth_keychain_services` resolves:
+        the one claude reads for this environment, and so the only one that can
+        shadow the seed we just wrote for it (#206). A fallback name is left
+        alone. With ``CLAUDE_CONFIG_DIR`` naming the default profile it is the
+        login of a claude started without the variable, which the switch's
+        outgoing backup never read, and the active read takes the file and a
+        managed key ahead of it. Deleting a hashed item is sanctioned where
+        authoring one is not: ``session.delete_macos_keychain_entry`` retires
+        one before every reseed, for this same reason.
 
         Returns whether no active item can shadow the file. ``delete_password``
         returns only on rc 0 or rc 44 (already absent) and raises otherwise, so
@@ -915,15 +958,14 @@ class CredentialStore:
         """
         if self._host.platform != Platform.MACOS:
             return True
-        cleared = True
-        for service in _active_oauth_keychain_services():
-            try:
-                macos_keychain.delete_password(
-                    service, macos_keychain.keychain_account_name()
-                )
-            except Exception:
-                cleared = False  # best-effort; a down Keychain can't be cleaned now
-        return cleared
+        try:
+            macos_keychain.delete_password(
+                _active_oauth_keychain_services()[0],
+                macos_keychain.keychain_account_name(),
+            )
+        except Exception:
+            return False  # best-effort; a down Keychain can't be cleaned now
+        return True
 
     def _write_credentials(self, credentials: str) -> None:
         """Write Claude Code's active credential, enforcing a single auth axis.
@@ -1082,7 +1124,7 @@ class CredentialStore:
         with self._pin_lock:
             self._pinned_to_oauth_file = False
         self._delete_active_keychain_entry()
-        cred_file = _active_credentials_file()
+        cred_file = get_credentials_path()
         try:
             if cred_file.exists():
                 cred_file.unlink()
@@ -1106,25 +1148,29 @@ class CredentialStore:
         the plaintext file and best-effort clears any stale Keychain entry (#30337),
         recording backend ``"file"``. Linux/WSL/Windows always write the file.
 
-        A custom profile takes that file path by choice, not as a fallback
-        (#206): the Keychain item for its store is one cswap must not author —
-        see ``session``'s module docstring on why writing claude's hashed
-        format is a hard "logged out" failure when it drifts — so the switch
-        retires the stale item and seeds ``.credentials.json``, as session
-        profiles are seeded, and lets claude migrate it on its first write.
-        That choice concerns the active credential only: it does not pin file
-        mode and leaves the backup backend on the Keychain. Only a failed
-        Keychain op (the write, or the retiring delete, which leaves an item
-        that claude reads before the seed) pins.
+        A custom profile takes that same file path deliberately, not as a
+        fallback (#206): its Keychain item is one cswap must not author — see
+        ``session``'s module docstring on why writing claude's hashed format is
+        a hard "logged out" failure when it drifts — so the switch retires the
+        stale item and seeds ``.credentials.json``, exactly as session profiles
+        are seeded, and lets claude migrate it on its first write. That route
+        does not pin file mode once the stale item is verifiably gone: nothing
+        failed, and claude (2.1.322) puts its first rotation back in the
+        Keychain, so the next read has to ask the Keychain first, as claude
+        does. A pin would also move this process's backup writes to ``.enc``
+        files on a Mac whose Keychain works. A failed retiring delete is a
+        Keychain failure: the item it leaves is one claude reads before the
+        seed, so it is recorded as one.
 
         Raises:
             CredentialWriteError: If writing credentials fails.
         """
-        keychain_healthy = self._use_keychain()
-        profile_store_by_choice = (
-            keychain_healthy and not _active_store_is_the_default_secure_store()
-        )
-        if keychain_healthy and not profile_store_by_choice:
+        keychain_usable = self._use_keychain()
+        default_store = keychain_usable and _active_store_is_the_default_secure_store()
+        # The Keychain answers and the file is where this profile's write
+        # belongs: a routing choice, as opposed to a fallback after a failure.
+        deliberate_file_route = keychain_usable and not default_store
+        if default_store:
             try:
                 self._kc_call(
                     macos_keychain.set_password,
@@ -1144,19 +1190,19 @@ class CredentialStore:
                 self._last_active_credentials_backend = "keychain"
                 return
 
-        # File mode: non-macOS, macOS Keychain known unusable, a Keychain write
-        # that just failed, or a custom profile's own store. Write the plaintext
-        # file and (macOS) best-effort clear any stale Keychain entry so Claude
-        # Code's keychain-first read can't shadow it (#30337).
+        # File mode: non-macOS, a custom profile on macOS, macOS Keychain known
+        # unusable, or a Keychain write that just failed. Write the plaintext file
+        # and (macOS) best-effort clear any stale Keychain entry so Claude Code's
+        # keychain-first read can't shadow it (#30337).
         try:
             self._write_active_credentials_file(credentials)
         except Exception as e:
             raise CredentialWriteError(f"Failed to write credentials: {e}")
         cleared = self._delete_active_keychain_entry()
-        if profile_store_by_choice and not cleared:
+        if deliberate_file_route and not cleared:
             self._record_keychain_failure()
         if self._host.platform == Platform.MACOS and not (
-            profile_store_by_choice and cleared
+            deliberate_file_route and cleared
         ):
             # The delete above is best-effort; a stale Keychain item may remain.
             # Pin file mode so a later read-timeout cooldown can't re-probe onto
@@ -1185,7 +1231,7 @@ class CredentialStore:
         succeeded, so a failure here must not fail the switch — it only means a
         running session may lag until restart.
         """
-        cred_file = _active_credentials_file()
+        cred_file = get_credentials_path()
         if not cred_file.exists():
             return
         try:
