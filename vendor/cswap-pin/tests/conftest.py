@@ -872,7 +872,7 @@ try:  # pragma: no cover - one branch per environment, both are real
 except PackageNotFoundError:
     _PIN_VER = re.escape("0+unknown")
 
-PIN_STAMP = r"\] cswap-pin/" + _PIN_VER + r" pid=\d+ "
+PIN_STAMP = r"\] cswap-pin/" + _PIN_VER + r"(?:\+[^\s@]+@[0-9a-f]{1,40})? pid=\d+ "
 
 
 def release_only_case(case):

@@ -14981,25 +14981,31 @@ class TestDrainReportsWhatItCut:
             pin_token_provider=lambda: "PIN-TOKEN",
             upstream=("127.0.0.1", 1),
         )
-        old_pump = pp._PUMP
+        old_pump, old_beat = pp._PUMP, pp._DRAINING_BEAT_SECONDS
         _Chatty.released = []
         pp._PUMP = _Chatty("bridge")
+        pp._DRAINING_BEAT_SECONDS = 0.05
         try:
             th = threading.Thread(target=proxy.await_inflight,
                                   args=(float("inf"),), daemon=True)
             th.start()
             th.join(timeout=3.0)
             still_waiting = th.is_alive()
+            released = list(_Chatty.released)
+            pp._PUMP.live = 0
+            th.join(timeout=5.0)
+            ended = not th.is_alive()
         finally:
-            pp._PUMP = old_pump
+            pp._PUMP, pp._DRAINING_BEAT_SECONDS = old_pump, old_beat
         assert still_waiting, (
             "the drain stopped waiting on a bridge whose peer is still "
             "talking — the only thing that ends this wait must be the stream "
             "ending, never a timer")
-        assert "bridge" not in _Chatty.released, (
+        assert "bridge" not in released, (
             "the drain RELEASED a live bridge tunnel. That is the cut this "
             "invariant exists to prevent: the peer sees EOF, the session goes "
             "deaf, and nothing rebuilds the receive side")
+        assert ended, "the drain did not end when the stream did"
 
     def case_CONTROL_a_bulk_tunnel_is_not_cut_either(self, certdir):
         """THE OTHER KIND, held by the same rule.
@@ -15019,9 +15025,11 @@ class TestDrainReportsWhatItCut:
             upstream=("127.0.0.1", 1),
         )
         old_pump, old_cap = pp._PUMP, pp._TUNNEL_DRAIN_SECONDS
+        old_beat = pp._DRAINING_BEAT_SECONDS
         _Chatty.released = []
         pp._PUMP = _Chatty("tunnel")        # a bulk transfer, not a bridge
         pp._TUNNEL_DRAIN_SECONDS = 0.0      # the deadline is already past
+        pp._DRAINING_BEAT_SECONDS = 0.05
         try:
             t0 = time.monotonic()
             # It must NOT return on the clock. The bound that applies here is
@@ -15034,15 +15042,21 @@ class TestDrainReportsWhatItCut:
             th.join(timeout=3.0)
             still_waiting = th.is_alive()
             waited = time.monotonic() - t0
+            released = list(_Chatty.released)
+            pp._PUMP.live = 0
+            th.join(timeout=5.0)
+            ended = not th.is_alive()
         finally:
             pp._PUMP, pp._TUNNEL_DRAIN_SECONDS = old_pump, old_cap
+            pp._DRAINING_BEAT_SECONDS = old_beat
         assert still_waiting, (
             "the drain gave up on a bulk tunnel after %.1fs; a transfer still "
             "moving bytes is real work and only silence may end this wait"
             % waited)
-        assert "bridge" not in _Chatty.released and not _Chatty.released, (
+        assert "bridge" not in released and not released, (
             "a non-bridge tunnel was released by the bridge deadline: %r"
-            % (_Chatty.released,))
+            % (released,))
+        assert ended, "the drain did not end when the transfer did"
 
     def case_a_released_blind_tunnel_leaves_no_client_socket_behind(
             self, certdir):
@@ -20484,7 +20498,8 @@ class TestAHandoverMidDrainDropsTheClock:
         `_holder_owns` then answers what its caller chose for "cannot tell",
         its ``unknown``. ``emfile`` leaves `_holder_owns` REAL and fails every
         `/proc/<pid>/cmdline` read with EMFILE, as a daemon out of descriptors
-        gets. Returns (clock, pump,
+        gets. Returns (the drain's elapsed time on the clock it reads, real time
+        included, pump,
         log, the clock times `_holder_owns` was read at)."""
         import cswap_pin.proxy as pp
         certdir = tmp_path / "pin-proxy"
@@ -20538,10 +20553,11 @@ class TestAHandoverMidDrainDropsTheClock:
         proxy.port = 1234
         monkeypatch.setattr(proxy, "_owed_still_moving", lambda _s: False)
         err = io.StringIO()
+        began = real()
         with contextlib.redirect_stderr(err):
             proxy.await_inflight(pp.teardown_drain_budget(
                 "signal SIGTERM", held))
-        return clock[0], pump, err.getvalue(), reads
+        return real() + clock[0] - began, pump, err.getvalue(), reads
 
     def test_an_unheld_drain_waits_out_a_successor_slower_than_the_launchs_wait(
             self, tmp_path, monkeypatch):
@@ -21833,8 +21849,8 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             monkeypatch.setattr(
                 pp, "_switch_off_walled_account",
                 lambda *a, **k: asked.append(a) or real(*a, **k))
-            fleet = (time.time() + 500, "seven_day")
-            pp._fleet_exhausted = fleet
+            held = time.time() + 500
+            pp._fleet_held_until = held
             got = self._relay(auth="Bearer " + bearer, ua="claude-swap/1.0")
             assert got.startswith(b"HTTP/1.1 429"), (bearer, got[:60])
             low = got.lower()
@@ -21843,7 +21859,8 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
                 assert header in low, (bearer, header, got[:300])
             assert low.count(b"unified-status") == 1, (bearer, got[:300])
             assert not asked, (bearer, asked)
-            assert pp._fleet_exhausted == fleet, pp._fleet_exhausted
+            assert pp._fleet_held_until == held, pp._fleet_held_until
+            assert not pp._test_waits, pp._test_waits
             assert not pp._walled_switch_seen, pp._walled_switch_seen
             assert not pp._walled_switch_seen_by_session
             assert not pp._walled_slots, pp._walled_slots

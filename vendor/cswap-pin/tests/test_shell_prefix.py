@@ -51,7 +51,7 @@ def prefix(state):
 
 def _env(tmp_path, **extra):
     """An environment built from scratch: the six proxies set, NO_PROXY set."""
-    env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"],
+    env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"], "SHELL": "/bin/sh",
            "NO_PROXY": NO_PROXY, "no_proxy": NO_PROXY}
     env.update({v: "http://127.0.0.1:1" for v in SIX})
     env.update(extra)

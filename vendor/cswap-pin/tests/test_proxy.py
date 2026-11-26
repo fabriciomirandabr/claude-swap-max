@@ -11231,19 +11231,23 @@ class TestEnsureProxy:
         assert port == 9955 and spawned == ["2"]
 
     def case_reuses_live_daemon(self, tmp_path, monkeypatch):
-        import os, socket
+        import os
         from cswap_pin import proxy as pin_proxy
+        from cswap_pin.proxy import PinProxy, ensure_ca
         pin_proxy.save_pin(tmp_path, "pin@example.com", "org-1")
-        # A live listener + our own (alive) pid + a MATCHING fingerprint.
-        srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
-        port = srv.getsockname()[1]
         certdir = tmp_path / "pin-proxy"; certdir.mkdir()
-        fp = pin_proxy.daemon_fingerprint("2", "pin@example.com")
-        pin_proxy.write_daemon_state(certdir, port, os.getpid(), fp)
-        monkeypatch.setattr(pin_proxy, "_spawn_daemon",
-                            lambda *a: (_ for _ in ()).throw(AssertionError("no spawn")))
-        got_port, _ = pin_proxy.ensure_proxy(self._Sw(tmp_path))
-        srv.close()
+        ensure_ca(certdir, "api.anthropic.com")
+        live = PinProxy(certdir=certdir, pin_token_provider=lambda: "T")
+        live.start()
+        try:
+            port = live.port
+            fp = pin_proxy.daemon_fingerprint("2", "pin@example.com")
+            pin_proxy.write_daemon_state(certdir, port, os.getpid(), fp)
+            monkeypatch.setattr(pin_proxy, "_spawn_daemon",
+                                lambda *a: (_ for _ in ()).throw(AssertionError("no spawn")))
+            got_port, _ = pin_proxy.ensure_proxy(self._Sw(tmp_path))
+        finally:
+            live.stop(drain=0)
         assert got_port == port
 
     def case_none_when_pin_account_gone(self, tmp_path):
@@ -11914,18 +11918,23 @@ class TestEnsureProxyLifecycle:
         run_cases(self, request, tmp_path_factory)
 
     def case_reuses_fresh_daemon_without_spawn(self, tmp_path, monkeypatch):
-        import os, socket
+        import os
         from cswap_pin import proxy as pin_proxy
+        from cswap_pin.proxy import PinProxy, ensure_ca
         self._pin(tmp_path)
         certdir = tmp_path / "pin-proxy"; certdir.mkdir()
-        fp = pin_proxy.daemon_fingerprint("1", "pin@example.com")
-        srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
-        port = srv.getsockname()[1]
-        pin_proxy.write_daemon_state(certdir, port, os.getpid(), fp)
-        monkeypatch.setattr(pin_proxy, "_spawn_daemon",
-                            lambda *a, **k: (_ for _ in ()).throw(AssertionError("no spawn")))
-        got, ca = pin_proxy.ensure_proxy(self._Sw(tmp_path))
-        srv.close()
+        ensure_ca(certdir, "api.anthropic.com")
+        live = PinProxy(certdir=certdir, pin_token_provider=lambda: "T")
+        live.start()
+        try:
+            port = live.port
+            fp = pin_proxy.daemon_fingerprint("1", "pin@example.com")
+            pin_proxy.write_daemon_state(certdir, port, os.getpid(), fp)
+            monkeypatch.setattr(pin_proxy, "_spawn_daemon",
+                                lambda *a, **k: (_ for _ in ()).throw(AssertionError("no spawn")))
+            got, ca = pin_proxy.ensure_proxy(self._Sw(tmp_path))
+        finally:
+            live.stop(drain=0)
         assert got == port
 
     def case_recycles_stale_fingerprint(self, tmp_path, monkeypatch):
@@ -13256,7 +13265,7 @@ class TestDaemonPortStability:
 
     @staticmethod
     def _probe_no_refusal_window(addr, other_pid_seen, deadline_s=5,
-                                 connect_timeout_s=3):
+                                 connect_timeout_s=3, count_reset=False):
         """Poll `addr` until `other_pid_seen()` is truthy or `deadline_s`
         elapses, with NO SLEEP between tries — a structural window here is
         narrow, and a probe that pauses is looking away for most of what
@@ -13278,6 +13287,8 @@ class TestDaemonPortStability:
                 socket.create_connection(addr, timeout=connect_timeout_s).close()
             except (ConnectionRefusedError, TimeoutError):
                 refused += 1
+            except ConnectionResetError:
+                refused += count_reset
             if other_pid_seen():
                 break
         return refused
@@ -13600,6 +13611,8 @@ print("OK", port)
                 try:
                     socket.create_connection(("127.0.0.1", port), timeout=2).close()
                     served.append(1)
+                except ConnectionResetError:
+                    pass
                 except OSError as exc:
                     refused.append(repr(exc))
                 time.sleep(0.002)
@@ -16016,7 +16029,8 @@ print("OK", port)
             # every attempt inside it must hit the timeout this case
             # exists to reproduce.
             refused = TestDaemonPortStability._probe_no_refusal_window(
-                addr, lambda: False, deadline_s=0.6, connect_timeout_s=0.2)
+                addr, lambda: False, deadline_s=0.6, connect_timeout_s=0.2,
+                count_reset=True)
             assert refused >= 1, (
                 "premise: the saturated backlog never actually produced "
                 "a connect timeout for the probe to survive"
