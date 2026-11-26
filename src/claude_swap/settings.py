@@ -318,7 +318,7 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
         spec.json_key for spec in SETTING_SPECS.values() if spec.section == section
     )
     for section in _SECTION_DEFAULT_SOURCES
-}
+} | {"remoteControl": ("pinnedEmail", "pinnedOrganizationUuid", "debugSlowMs")}
 
 # How alike two names must be (difflib ratio, compared without case) before
 # one is offered as the spelling the other meant. 0.9 admits one wrong,

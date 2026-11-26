@@ -616,6 +616,34 @@ class TestUnrecognizedKeys:
         assert loaded.hysteresis_pct == AutoSwitchSettings().hysteresis_pct
         assert loaded.cooldown_seconds == AutoSwitchSettings().cooldown_seconds
 
+    def test_the_pin_section_is_known_and_survives_a_config_write(
+        self, tmp_path: Path
+    ):
+        pin = {
+            "pinnedEmail": "a@example.com",
+            "pinnedOrganizationUuid": "org-1",
+            "debugSlowMs": 1500,
+        }
+        settings_path(tmp_path).write_text(
+            json.dumps({"schemaVersion": 1, "remoteControl": pin})
+        )
+        assert unrecognized_keys(tmp_path) == []
+
+        set_setting(tmp_path, "autoswitch.threshold", "80")
+        assert json.loads(settings_path(tmp_path).read_text())["remoteControl"] == pin
+        assert unrecognized_keys(tmp_path) == []
+
+        unset_setting(tmp_path, "autoswitch.threshold")
+        assert json.loads(settings_path(tmp_path).read_text())["remoteControl"] == pin
+
+    def test_an_unknown_key_in_the_pin_section_is_named(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({
+            "remoteControl": {"pinnedEmail": "a@example.com", "pinnedEmial": "x"},
+        }))
+        assert unrecognized_keys(tmp_path) == [
+            UnrecognizedKey("remoteControl.pinnedEmial", "remoteControl.pinnedEmail")
+        ]
+
     def test_mistyped_section_is_named(self, tmp_path: Path):
         settings_path(tmp_path).write_text(
             json.dumps({"autoSwitch": {"threshold": 70}})
