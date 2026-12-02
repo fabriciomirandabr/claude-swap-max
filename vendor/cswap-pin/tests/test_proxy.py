@@ -7371,6 +7371,17 @@ class TestIsPinnedRoute:
             # dynamically either (`deploy/$` is 0).
             ("/api/frame/deploy/direct", True,
              "artifact publishes are owned by the creating bearer too"),
+            ("/api/artifacts/mcp", True,
+             "the Artifacts MCP endpoint Claude Code 2.1.334 publishes "
+             "through, on the live login's OAuth bearer: unswapped, a "
+             "session's artifact landed on the active account"),
+            ("/api/artifacts/mcp?x=1", True, "same endpoint, query form"),
+            ("/api/artifacts/mcp/upload/abc_DEF-123", False,
+             "sent with auth none and an x-upload-token: no bearer to swap"),
+            ("/api/artifacts/mcp/pre-publish/abc_DEF-123", False,
+             "sent with auth none and an x-upload-token: no bearer to swap"),
+            ("/api/artifacts/mcpX", False, "the match must stop at the name"),
+            ("/api/artifacts/", False, "exact, never the subtree"),
             ("/api/frame/read/frame_01ABC", True,
              "reading a frame this pin owns — the 2.1.281 binary's own "
              "route, same subtree as deploy/direct"),

@@ -350,7 +350,11 @@ class AutoScreen(Screen):
             binding = binding_window(
                 oauth.relevant_windows(acc.usage.last_good, models),
                 line,
-                weekly,
+                (
+                    acc.policy.weekly_threshold
+                    if acc.policy.weekly_threshold is not None
+                    else weekly
+                ),
                 scale=threshold,
             )
             head, entry = Text(), Text()
@@ -376,7 +380,11 @@ class AutoScreen(Screen):
                     f"  {binding.label} {binding.pct:3.0f}% used",
                     style=palette.severity(binding.pct),
                 )
-                if weekly is not None or acc.policy.threshold is not None:
+                if (
+                    weekly is not None
+                    or acc.policy.threshold is not None
+                    or acc.policy.weekly_threshold is not None
+                ):
                     entry.append(
                         f" (line {pct_label(binding.line)}%)", style=palette.muted
                     )

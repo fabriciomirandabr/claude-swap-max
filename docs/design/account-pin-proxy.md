@@ -20,8 +20,9 @@ credential and therefore also follow the swap, which the user does NOT want:
   worker-JWT refresh. So a swap moves RC to the new account: the phone/web loses
   the session (it now lives under a different account) and stale "ghost"
   sessions pile up.
-- **Artifacts** ("frames") — published under `/api/frame/*`, owned by the
-  creating bearer. A swap makes republish fail (403/404) and the artifact
+- **Artifacts** ("frames") — published under `/api/frame/*` and, since the
+  built-in `claude-artifacts` MCP server, through `/api/artifacts/mcp`, owned
+  by the creating bearer. A swap makes republish fail (403/404) and the artifact
   "disappears" from the account you're logged into on the web.
 
 Goal: **inference follows the swap; RC and artifacts stay pinned to one chosen
@@ -59,7 +60,7 @@ cswap-proxy  (NEW, this feature)
       /v1/code/sessions[/…] , /v1/sessions[/…]  → replace Authorization: Bearer <PIN token>
       /v1/environments , …/bridge[/…] ,
         …/<env>/bridge/reconnect               → replace Authorization: Bearer <PIN token>
-      /api/frame/*                             → replace Authorization: Bearer <PIN token>
+      /api/frame/* , /api/artifacts/mcp        → replace Authorization: Bearer <PIN token>
       NOT swapped, reached by a pattern and refused by a guard:
         /v1/(code/)?sessions/<id>/(worker[/…]|client/presence) , ?beta=true UNDER /v1/environments
       NOT swapped, reached by nothing (no guard, see below):

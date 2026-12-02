@@ -140,6 +140,13 @@ class AccountPolicy:
         on one shared account no longer means taxing the whole fleet with a
         global line set to the strictest member's.
 
+    ``weekly_threshold``
+        This account's own line for the windows that reset weekly (7d and
+        per-model). ``None`` inherits ``autoswitch.weeklyThreshold``, and
+        through it ``threshold`` when that is unset. ``threshold`` alone moves
+        only the 5-hour window once a weekly line is configured, so an
+        account that must keep a weekly reserve needs this one.
+
     ``standby``
         "Last man standing": held out of candidate selection while any
         non-standby account can still be landed on, and offered only when none
@@ -153,6 +160,7 @@ class AccountPolicy:
     threshold: float | None = None
     standby: bool = False
     priority: int = 0
+    weekly_threshold: float | None = None
 
 
 class Platform(Enum):

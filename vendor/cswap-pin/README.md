@@ -770,7 +770,8 @@ claude session
                    swaps bearer on: /v1/code/sessions*, /v1/sessions/*,
                                     /v1/environments, /v1/environments/bridge*,
                                     /v1/environments/<env>/bridge/reconnect,
-                                    /api/frame/*, /v1/ultrareview/*
+                                    /api/frame/*, /api/artifacts/mcp,
+                                    /v1/ultrareview/*
                    passes through:  /v1/messages, /api/oauth/usage, everything else
                    NEVER swapped:   .../worker/*, .../client/presence,
                                     /v1/environments/<env>/work/*, ?beta=true

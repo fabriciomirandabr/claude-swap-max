@@ -27,6 +27,7 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap import cli
+from claude_swap.settings import set_setting
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 from tests.test_account_policy_store import PolicyStoreBase
@@ -173,6 +174,117 @@ class TestThresholdListing(PolicyCliBase):
         out = capsys.readouterr().out.strip()
         assert out != ""
         assert "90" in out, "the global default is still worth printing"
+
+
+class TestThresholdWeekly(PolicyCliBase):
+    """`cswap threshold NUM [PCT] --weekly PCT` sets the account's own weekly
+    line, apart from its 5-hour threshold."""
+
+    def test_weekly_without_an_account_errors(self, temp_home: Path, capsys):
+        s = self._fleet(temp_home)
+        before = self._bytes(s)
+
+        with pytest.raises(SystemExit) as exc:
+            self._threshold(["--weekly", "90"])
+
+        assert exc.value.code == 2
+        assert "required with --weekly" in capsys.readouterr().err
+        assert self._bytes(s) == before
+
+    @pytest.mark.parametrize("bad", ["150", "20", "100"])
+    def test_an_out_of_range_weekly_writes_nothing(
+        self, temp_home: Path, capsys, bad: str
+    ):
+        s = self._fleet(temp_home)
+        before = self._bytes(s)
+
+        with pytest.raises(SystemExit) as exc:
+            self._threshold(["2", "85", "--weekly", bad])
+
+        assert exc.value.code != 0
+        assert self._bytes(s) == before
+
+    def test_it_stores_both_lines_apart(self, temp_home: Path, capsys):
+        self._fleet(temp_home)
+        self._threshold(["2", "85", "--weekly", "90"])
+
+        record = self._record(ClaudeAccountSwitcher(), "2")
+        assert record["threshold"] == 85.0
+        assert record["weeklyThreshold"] == 90.0
+
+    def test_a_pct_alone_leaves_the_weekly_line_unset(
+        self, temp_home: Path, capsys
+    ):
+        s = self._fleet(temp_home)
+        set_setting(s.backup_dir, "autoswitch.weeklyThreshold", "97")
+
+        self._threshold(["2", "85"])
+
+        record = self._record(ClaudeAccountSwitcher(), "2")
+        assert record["threshold"] == 85.0
+        assert "weeklyThreshold" not in record
+
+    def test_weekly_alone_leaves_the_threshold_unset(
+        self, temp_home: Path, capsys
+    ):
+        self._fleet(temp_home)
+        self._threshold(["2", "--weekly", "90"])
+
+        record = self._record(ClaudeAccountSwitcher(), "2")
+        assert record["weeklyThreshold"] == 90.0
+        assert "threshold" not in record
+
+    def test_unset_removes_both_lines(self, temp_home: Path, capsys):
+        self._fleet(temp_home)
+        self._threshold(["2", "85", "--weekly", "90"])
+        self._threshold(["2", "--unset"])
+
+        record = self._record(ClaudeAccountSwitcher(), "2")
+        assert "threshold" not in record
+        assert "weeklyThreshold" not in record
+
+    def test_the_listing_shows_the_weekly_line_on_the_global_and_the_account(
+        self, temp_home: Path, capsys
+    ):
+        s = self._fleet(temp_home)
+        set_setting(s.backup_dir, "autoswitch.weeklyThreshold", "97")
+        self._threshold(["2", "85", "--weekly", "90"])
+        capsys.readouterr()
+
+        self._threshold([])
+        out = capsys.readouterr().out
+
+        assert "global default  90% · weekly 97%" in out, out
+        assert "Account-2  85% · weekly 90%" in out, out
+
+    def test_the_listing_omits_the_weekly_line_when_none_is_set(
+        self, temp_home: Path, capsys
+    ):
+        self._fleet(temp_home)
+        self._threshold(["2", "85"])
+        capsys.readouterr()
+
+        self._threshold([])
+
+        assert "weekly" not in capsys.readouterr().out
+
+    def test_the_json_list_emits_the_weekly_line_only_when_set(
+        self, temp_home: Path
+    ):
+        s = self._fleet(temp_home)
+        self._threshold(["2", "85", "--weekly", "90"])
+        self._threshold(["3", "85"])
+
+        rows = {
+            r["number"]: r
+            for r in ClaudeAccountSwitcher().list_accounts(
+                json_output=True, fetch=set()
+            )["accounts"]
+        }
+
+        assert rows[2]["weeklyThreshold"] == pytest.approx(90.0)
+        assert "weeklyThreshold" not in rows[3]
+        assert "weeklyThreshold" not in rows[1]
 
 
 class TestStandbyVerbs(PolicyCliBase):

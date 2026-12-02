@@ -1317,3 +1317,129 @@ class TestADepartureOnTheAccountsOwnLineKeepsTheTargetLoopExits:
             outcome, _ = _tick(h, [self._snapshot(active=60.0)])
         assert outcome is TickOutcome.ERROR
         assert any(isinstance(e, ErrorEvent) for e in h.events)
+
+
+class TestAnAccountsOwnWeeklyLine:
+    """Regression, 2026-12-02: with `autoswitch.weeklyThreshold` at 99.9 an
+    account's own threshold moved only its 5-hour window, so an account that
+    reports just weekly windows ran to 100% of its 7d before the rotation left
+    it. `cswap threshold <account> --weekly <pct>` gives that account its own
+    line for the 7d and per-model windows; every other account keeps the
+    fleet's."""
+
+    PEERS = {"2": _usage7(10.0, 10.0), "3": _usage7(10.0, 10.0)}
+
+    def test_the_7d_window_departs_on_the_accounts_weekly_line(self, temp_home):
+        h = _fleet(temp_home, weekly_threshold=99.9)
+        h.switcher.set_account_threshold("1", 90.0, weekly=True)
+        h.engine = h._make_engine()
+        outcome = h.tick_with_usage({"1": _usage7(10.0, 92.0), **self.PEERS})
+        assert outcome is TickOutcome.SWITCHED, _reasons(h)
+        assert h.active_number() != 1
+
+    def test_an_account_without_one_keeps_the_fleet_weekly_line(self, temp_home):
+        h = _fleet(temp_home, weekly_threshold=99.9)
+        h.switcher.set_account_threshold("2", 90.0, weekly=True)
+        h.engine = h._make_engine()
+        outcome = h.tick_with_usage({"1": _usage7(10.0, 92.0), **self.PEERS})
+        assert outcome is TickOutcome.NO_ACTION
+        assert "below-threshold" in _reasons(h)
+        assert _details(h)[0] == "7d 92% < 99.9%"
+
+    def test_it_applies_with_no_fleet_weekly_line(self, temp_home):
+        h = _fleet(temp_home)
+        h.switcher.set_account_threshold("1", 60.0, weekly=True)
+        h.engine = h._make_engine()
+        outcome = h.tick_with_usage({"1": _usage7(70.0, 62.0), **self.PEERS})
+        assert outcome is TickOutcome.SWITCHED, _reasons(h)
+        assert h.active_number() != 1
+
+    def test_the_poll_event_and_the_cadence_carry_it(self, temp_home):
+        h = _fleet(temp_home, weekly_threshold=99.9)
+        h.switcher.set_account_threshold("1", 90.0, weekly=True)
+        h.engine = h._make_engine()
+        h.tick_with_usage({"1": _usage7(40.0, 40.0), **self.PEERS})
+        poll = _polls(h)[0]
+        assert poll.threshold == pytest.approx(GLOBAL)
+        assert poll.weekly_threshold == pytest.approx(90.0)
+        assert h.engine._min_effective_weekly() == pytest.approx(90.0)
+
+    def test_the_map_resolves_one_account_against_the_fleet(self):
+        lines = ThresholdMap({}, 90.0, {"1": 90.0})
+        assert lines.weekly("1", 99.9) == pytest.approx(90.0)
+        assert lines.weekly("2", 99.9) == pytest.approx(99.9)
+        assert lines.weekly("2", None) is None
+        assert lines["1"] == pytest.approx(90.0)
+
+    def test_the_store_keeps_the_two_lines_apart(self, temp_home):
+        h = _fleet(temp_home)
+        h.switcher.set_account_threshold("1", 85.0)
+        h.switcher.set_account_threshold("1", 90.0, weekly=True)
+        policy = h.switcher.account_policies()["1"]
+        assert policy.threshold == pytest.approx(85.0)
+        assert policy.weekly_threshold == pytest.approx(90.0)
+        h.switcher.set_account_threshold("1", None, weekly=True)
+        policy = h.switcher.account_policies()["1"]
+        assert policy.threshold == pytest.approx(85.0)
+        assert policy.weekly_threshold is None
+
+    def test_the_cadence_line_keeps_an_account_without_one_on_its_threshold(
+        self, temp_home
+    ):
+        """With no fleet weekly line an account without its own weekly line is
+        judged on its threshold for the 7d window, so it sets the cadence
+        minimum at that value; another account's higher weekly line must not
+        lift it."""
+        h = _fleet(temp_home)
+        h.switcher.set_account_threshold("1", 95.0, weekly=True)
+        assert h.engine._min_effective_weekly() == pytest.approx(GLOBAL)
+        h.switcher.set_account_threshold("2", 70.0)
+        assert h.engine._min_effective_weekly() == pytest.approx(70.0)
+
+    @pytest.mark.parametrize("own", [True, False])
+    def test_the_per_model_window_departs_on_the_accounts_weekly_line(
+        self, temp_home, own
+    ):
+        h = _fleet(temp_home, weekly_threshold=99.9, model="Fable")
+        if own:
+            h.switcher.set_account_threshold("1", 90.0, weekly=True)
+        h.engine = h._make_engine()
+
+        def fable(pct: float) -> dict:
+            return {
+                "five_hour": {"pct": 10.0},
+                "seven_day": {"pct": 10.0},
+                "scoped": [{"name": "Fable", "pct": pct}],
+            }
+
+        outcome = h.tick_with_usage(
+            {"1": fable(92.0), "2": fable(10.0), "3": fable(10.0)}
+        )
+        if own:
+            assert outcome is TickOutcome.SWITCHED, _reasons(h)
+            assert h.active_number() != 1
+        else:
+            assert outcome is TickOutcome.NO_ACTION, _reasons(h)
+
+    @pytest.mark.parametrize("own", [True, False])
+    def test_a_candidate_is_judged_on_its_own_weekly_line(self, temp_home, own):
+        h = _fleet(temp_home, weekly_threshold=99.9)
+        if own:
+            h.switcher.set_account_threshold("2", 90.0, weekly=True)
+        h.engine = h._make_engine()
+        outcome = h.tick_with_usage(
+            {
+                "1": _usage7(10.0, 100.0),
+                "2": _usage7(10.0, 92.0),
+                "3": _usage7(10.0, 95.0),
+            }
+        )
+        assert outcome is TickOutcome.SWITCHED, _reasons(h)
+        assert h.active_number() == (3 if own else 2)
+
+    def test_a_threshold_alone_does_not_move_the_7d_line(self, temp_home):
+        h = _fleet(temp_home, weekly_threshold=99.9)
+        h.switcher.set_account_threshold("1", 60.0)
+        h.engine = h._make_engine()
+        outcome = h.tick_with_usage({"1": _usage7(10.0, 92.0), **self.PEERS})
+        assert outcome is TickOutcome.NO_ACTION

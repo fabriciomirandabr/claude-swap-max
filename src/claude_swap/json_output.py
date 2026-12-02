@@ -434,6 +434,8 @@ def account_row(
     # byte-identical to those from before this feature existed.
     if policy.threshold is not None:
         row["threshold"] = policy.threshold
+    if policy.weekly_threshold is not None:
+        row["weeklyThreshold"] = policy.weekly_threshold
     if policy.standby:
         row["standby"] = True
     # Additive field: when the stored login records the expiry of its refresh

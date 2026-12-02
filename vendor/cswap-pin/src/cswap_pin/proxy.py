@@ -5600,7 +5600,37 @@ def is_pinned_route(path: str, ua: str = "") -> bool:
         # pin whatever is added beside it next.
         or path == "/api/oauth/file_upload"
         or path.startswith("/api/oauth/file_upload?")
+        or is_artifacts_mcp_route(path)
     )
+
+
+ARTIFACTS_MCP_PATH = "/api/artifacts/mcp"
+
+
+def is_artifacts_mcp_route(path: str) -> bool:
+    """The Artifacts MCP endpoint: where Claude Code publishes, lists and
+    reads artifacts, on the OAuth bearer.
+
+    Read in the Claude Code 2.1.334 binary (the path is in 2.1.330 too): the
+    built-in `claude-artifacts` server is dialled at
+    `new URL("/api/artifacts/mcp", BASE_API_URL)` and its bearer comes from
+    `resolveBearerToken`, which returns the live login's `accessToken`. The
+    server files a publish under that bearer's account, so unswapped the
+    artifact lands on whichever account cswap has active while the browser,
+    signed in as the pinned one, cannot open it. Measured on 2026-12-02 with
+    three stored bearers on `tools/call list_artifacts`: the artifact a
+    session had just published was listed by the active account and absent
+    from the pinned one, and the `/api/frame/track` that follows a publish,
+    which IS swapped, answered 404 as the pin. The endpoint keeps no session
+    (`initialize` answers without `Mcp-Session-Id`), so a request swapped
+    mid-conversation stands on its own.
+
+    Exact, with its query form, never a prefix. The two subtrees under it,
+    `/api/artifacts/mcp/upload/<id>` and `/api/artifacts/mcp/pre-publish/<id>`,
+    are sent with `auth:"none"` and an `x-upload-token` the server issued: no
+    OAuth bearer is read there, so there is none to swap.
+    """
+    return path == ARTIFACTS_MCP_PATH or path.startswith(ARTIFACTS_MCP_PATH + "?")
 
 
 def is_connector_route(path: str, host: str = "api.anthropic.com") -> bool:
@@ -5622,8 +5652,11 @@ def is_artifact_route(path: str) -> bool:
     """A pinned route that must never go out as another account (T1592, rc
     requirement 13): a refused swap here relays the pin's own answer instead
     of resending as the session's active account. The two prefixes rc_six_gate
-    row 13 counts a `fell-back` on."""
-    return path.startswith(("/api/frame/", "/api/oauth/files/"))
+    row 13 counts a `fell-back` on, and the Artifacts MCP endpoint
+    (`is_artifacts_mcp_route`): a publish resent as the active account is the
+    artifact on the wrong account."""
+    return path.startswith(
+        ("/api/frame/", "/api/oauth/files/")) or is_artifacts_mcp_route(path)
 
 
 # A SESSION'S OWNER, MEASURED (T3415). The server fixes a Remote Control

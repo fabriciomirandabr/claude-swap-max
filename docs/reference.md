@@ -239,6 +239,7 @@ cswap remove 2                  # Remove an account
 cswap disable 2                 # Hold an account out of auto-rotation (keeps its login)
 cswap enable 2                  # Return a disabled account to rotation
 cswap threshold 2 85            # Switch away from account 2 at 85%, not the global default
+cswap threshold 1 90 --weekly 90  # Account 1 leaves at 90% on every window, 7d and per-model included
 cswap threshold 2 --unset       # Return account 2 to the global default
 cswap threshold                 # Show the global default and every per-account override
 cswap standby 3                 # Hold account 3 back as a last resort ("last man standing")

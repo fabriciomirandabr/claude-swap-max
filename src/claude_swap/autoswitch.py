@@ -10,8 +10,9 @@ consume the same stream.
 Policy in one paragraph: when any of the active account's usage windows (5h,
 7d, and the per-model windows named by ``settings.model``) reaches its own
 switch line — that account's **effective threshold** (its per-account
-override where one is set, otherwise ``settings.threshold``), or
-``settings.weekly_threshold`` for the windows that reset weekly once that is
+override where one is set, otherwise ``settings.threshold``), or, for the
+windows that reset weekly, that account's own weekly line where one is set
+and otherwise ``settings.weekly_threshold`` once that is
 set — switch to the candidate with the most headroom measured against its
 own lines (see ``lines.py``; with one line it is plain ``100 - max pct``) —
 proactively, so the old account is
@@ -561,14 +562,43 @@ class ThresholdMap(dict):
     of the ten call sites: they subscript directly (``thresholds[num]``), and
     a ``.get(num, default)`` convention would be one forgotten default away
     from a ``KeyError`` mid-tick, in a code path that runs unattended.
+
+    ``weekly_overrides`` holds the accounts with a weekly line of their own
+    (``AccountPolicy.weekly_threshold``); :meth:`weekly` resolves one account's
+    weekly line against the fleet's. The subscript stays the 5-hour line.
     """
 
-    def __init__(self, overrides: Mapping[str, float], default: float) -> None:
+    def __init__(
+        self,
+        overrides: Mapping[str, float],
+        default: float,
+        weekly_overrides: Mapping[str, float] | None = None,
+    ) -> None:
         super().__init__(overrides)
         self.default = default
+        self.weekly_overrides = dict(weekly_overrides or {})
 
     def __missing__(self, key: str) -> float:
         return self.default
+
+    def weekly(self, key: str, fleet: float | None) -> float | None:
+        """The line of ``key``'s weekly windows (7d and per-model): its own
+        where one is set, otherwise ``fleet`` (``autoswitch.weeklyThreshold``;
+        ``None`` leaves the account's threshold governing every window)."""
+        return self.weekly_overrides.get(key, fleet)
+
+
+_FLEET_WEEKLY = object()
+
+
+def _weekly_line(
+    thresholds: Mapping[str, float], num: str, fleet: float | None
+) -> float | None:
+    """One account's weekly line under a tick's threshold map. A plain mapping
+    carries no per-account weekly lines, so every account reads ``fleet``."""
+    if isinstance(thresholds, ThresholdMap):
+        return thresholds.weekly(num, fleet)
+    return fleet
 
 
 def _every_candidate_above_threshold(
@@ -783,7 +813,7 @@ class AutoSwitchEngine:
         # the minimum can only make collection earlier, never lazier — the
         # safe direction when accounts disagree about where their line is.
         switcher.set_poll_policy_inputs(
-            self._min_effective_threshold(), settings.weekly_threshold, self._models
+            self._min_effective_threshold(), self._min_effective_weekly(), self._models
         )
         self.on_event = on_event
         self.dry_run = dry_run
@@ -1199,6 +1229,11 @@ class AutoSwitchEngine:
                 if policy.threshold is not None
             },
             effective.threshold,
+            {
+                num: policy.weekly_threshold
+                for num, policy in policies.items()
+                if policy.weekly_threshold is not None
+            },
         )
 
     def _min_effective_threshold(
@@ -1222,6 +1257,33 @@ class AutoSwitchEngine:
             for num in self.switcher.switchable_account_numbers()
         ]
         return min(values) if values else self.settings.threshold
+
+    def _min_effective_weekly(
+        self, thresholds: ThresholdMap | None = None
+    ) -> float | None:
+        """The lowest weekly line across switchable accounts, for poll cadence
+        only, by the same reasoning as :meth:`_min_effective_threshold`: an
+        account with a weekly line of its own below the fleet's must be
+        collected tightly before IT crosses. ``None`` when no account has a
+        weekly line at all, so the threshold keeps governing every window.
+        With no per-account weekly line this is ``settings.weekly_threshold``.
+
+        With no fleet weekly line, an account without one of its own is judged
+        on its effective threshold for the 7d window, so it contributes that
+        value: another account's higher weekly line must not lift the minimum.
+        """
+        thresholds = thresholds if thresholds is not None else self._resolve_thresholds()
+        fleet = self.settings.weekly_threshold
+        lines = {
+            num: thresholds.weekly(num, fleet)
+            for num in self.switcher.switchable_account_numbers()
+        }
+        if all(line is None for line in lines.values()):
+            return fleet
+        return min(
+            line if line is not None else thresholds[num]
+            for num, line in lines.items()
+        )
 
     def _refresh_poll_policy_inputs(self, thresholds: ThresholdMap) -> None:
         """Re-pin poll cadence from this tick's threshold map.
@@ -1249,7 +1311,7 @@ class AutoSwitchEngine:
         """
         self.switcher.set_poll_policy_inputs(
             self._min_effective_threshold(thresholds),
-            self.settings.weekly_threshold,
+            self._min_effective_weekly(thresholds),
             self._models,
         )
 
@@ -1384,7 +1446,7 @@ class AutoSwitchEngine:
             current,
             quarantined,
             threshold=thresholds[current],
-            weekly_threshold=settings.weekly_threshold,
+            weekly_threshold=thresholds.weekly(current, settings.weekly_threshold),
         )
         self._emit(
             PollEvent(
@@ -1394,7 +1456,7 @@ class AutoSwitchEngine:
                 # render as "the threshold" must be the one the departure
                 # gate below actually used, or the UI contradicts the engine.
                 threshold=thresholds[current],
-                weekly_threshold=settings.weekly_threshold,
+                weekly_threshold=thresholds.weekly(current, settings.weekly_threshold),
                 fetch_errors={
                     num: entry.last_error
                     for num, entry in entries.items()
@@ -1433,7 +1495,8 @@ class AutoSwitchEngine:
             # lines.py). A readable headroom means a readable window, so the
             # account-wide fallback is unreachable; kept as the exact old test.
             active_binding = self._binding(
-                usage.get(current), settings, thresholds[current]
+                usage.get(current), settings, thresholds[current],
+                thresholds.weekly(current, settings.weekly_threshold),
             )
             below = (
                 not active_binding.over
@@ -1934,7 +1997,8 @@ class AutoSwitchEngine:
             and trigger != "rate-limit-hold"
             and current in switchable
             and self._priority_ready(
-                usage.get(current), headroom.get(current), settings, thresholds[current]
+                usage.get(current), headroom.get(current), settings, thresholds[current],
+                _weekly_line(thresholds, current, settings.weekly_threshold),
             )
         )
         if (
@@ -2073,7 +2137,7 @@ class AutoSwitchEngine:
                 self._models,
                 decided_now,
                 threshold=thresholds[current],
-                weekly_threshold=settings.weekly_threshold,
+                weekly_threshold=thresholds.weekly(current, settings.weekly_threshold),
                 scale=settings.threshold,
             ),
         )
@@ -2313,7 +2377,10 @@ class AutoSwitchEngine:
                 # `_left_account_recovered` uses when it, too, has no active
                 # to compare against: would the ranking accept the peer as a
                 # landing spot, i.e. is it under every one of its own lines?
-                left = self._binding(usage.get(barred), settings, thresholds[barred])
+                left = self._binding(
+                    usage.get(barred), settings, thresholds[barred],
+                    _weekly_line(thresholds, barred, settings.weekly_threshold),
+                )
                 if left is not None and not left.over:
                     return None
         return barred
@@ -2506,7 +2573,10 @@ class AutoSwitchEngine:
             # when a nearer window starts binding, never as a side effect
             # of the active spending down -- the failure mode a bare
             # dominance leg has, guarded directly in the mutation table.
-            peer = self._binding(usage.get(barred), settings, thresholds[barred])
+            peer_weekly = _weekly_line(thresholds, barred, settings.weekly_threshold)
+            peer = self._binding(
+                usage.get(barred), settings, thresholds[barred], peer_weekly
+            )
             if peer is not None and not peer.over:
                 return True
             peer_recovery_ts = _binding_recovery_ts(
@@ -2514,7 +2584,7 @@ class AutoSwitchEngine:
                 self._models,
                 now,
                 threshold=thresholds[barred],
-                weekly_threshold=settings.weekly_threshold,
+                weekly_threshold=peer_weekly,
                 scale=settings.threshold,
             )
             active_recovery_ts = _binding_recovery_ts(
@@ -2522,7 +2592,9 @@ class AutoSwitchEngine:
                 self._models,
                 now,
                 threshold=thresholds[current],
-                weekly_threshold=settings.weekly_threshold,
+                weekly_threshold=_weekly_line(
+                    thresholds, current, settings.weekly_threshold
+                ),
                 scale=settings.threshold,
             )
             # The active's recovery must be a REAL measurement, not merely
@@ -2587,7 +2659,8 @@ class AutoSwitchEngine:
                     return True
             else:
                 peer = self._binding(
-                    usage.get(barred), settings, thresholds[barred]
+                    usage.get(barred), settings, thresholds[barred],
+                    _weekly_line(thresholds, barred, settings.weekly_threshold),
                 )
                 if peer is not None and not peer.over:
                     return True
@@ -2607,7 +2680,9 @@ class AutoSwitchEngine:
                 self._models,
                 now,
                 threshold=thresholds[barred],
-                weekly_threshold=settings.weekly_threshold,
+                weekly_threshold=_weekly_line(
+                    thresholds, barred, settings.weekly_threshold
+                ),
                 scale=settings.threshold,
             )
             < was - RECOVERY_HYSTERESIS_S
@@ -2616,9 +2691,10 @@ class AutoSwitchEngine:
     def _priority_ready(
         self, value: dict | str | None, headroom: float | None,
         settings: AutoSwitchSettings, threshold: float,
+        weekly: object = _FLEET_WEEKLY,
     ) -> bool:
         """Priority rotation never lands at or above any configured line."""
-        binding = self._binding(value, settings, threshold)
+        binding = self._binding(value, settings, threshold, weekly)
         return (
             headroom is not None and headroom > 0
             and binding is not None and not binding.over
@@ -2647,12 +2723,16 @@ class AutoSwitchEngine:
         active_key = (
             key(current)
             if active_enabled and self._priority_ready(
-                usage.get(current), headroom.get(current), settings, thresholds[current]
+                usage.get(current), headroom.get(current), settings, thresholds[current],
+                _weekly_line(thresholds, current, settings.weekly_threshold),
             ) else None
         )
         ordered = [
             num for num in oauth_candidates
-            if self._priority_ready(usage.get(num), headroom.get(num), settings, thresholds[num])
+            if self._priority_ready(
+                usage.get(num), headroom.get(num), settings, thresholds[num],
+                _weekly_line(thresholds, num, settings.weekly_threshold),
+            )
             and (active_key is None or key(num) < active_key)
         ]
         ordered.sort(key=key)  # Sequence order breaks candidate ties.
@@ -2718,12 +2798,15 @@ class AutoSwitchEngine:
             h = headroom.get(num)
             if h is None or h <= 0 or not _reading_verified(entries.get(num), now):
                 continue
-            room = self._room(usage.get(num), settings, thresholds[num])
+            weekly = _weekly_line(thresholds, num, settings.weekly_threshold)
+            room = self._room(usage.get(num), settings, thresholds[num], weekly)
             if room is None:
                 room = thresholds[num] - (100.0 - h)
             if room <= 0 or room < settings.hysteresis_pct:
                 continue
-            binding = self._binding(usage.get(num), settings, thresholds[num])
+            binding = self._binding(
+                usage.get(num), settings, thresholds[num], weekly
+            )
             lh = binding.line_headroom if binding is not None else h
             reset = _seven_day_reset_ts(usage.get(num), now)
             soonest = reset if reset is not None else float("inf")
@@ -2779,7 +2862,10 @@ class AutoSwitchEngine:
         # consume-first phase-2 refetch hands in fresh `usage`, so nothing the
         # trigger computed is reused here.
         bindings = {
-            num: self._binding(usage.get(num), settings, thresholds[num])
+            num: self._binding(
+                usage.get(num), settings, thresholds[num],
+                _weekly_line(thresholds, num, settings.weekly_threshold),
+            )
             for num in (*oauth_candidates, current)
         }
         active_binding = bindings[current]
@@ -2881,7 +2967,10 @@ class AutoSwitchEngine:
             # Points left before the candidate reaches the nearest of its own
             # lines, each window in its own points (`lines.line_room`); the
             # single line against raw `h` when it reports no window.
-            room = self._room(usage.get(num), settings, thresholds[num])
+            room = self._room(
+                usage.get(num), settings, thresholds[num],
+                _weekly_line(thresholds, num, settings.weekly_threshold),
+            )
             if room is None:
                 room = thresholds[num] - (100.0 - h)
             over = (
@@ -3301,11 +3390,14 @@ class AutoSwitchEngine:
     # -- helpers --------------------------------------------------------------
 
     def _binding(
-        self, value: dict | str | None, settings: AutoSwitchSettings, line: float
+        self, value: dict | str | None, settings: AutoSwitchSettings, line: float,
+        weekly: object = _FLEET_WEEKLY,
     ) -> BindingWindow | None:
         """The window binding this account under the tick's lines (see
         ``lines.binding_window``), or None when it reports no window. ``line``
-        is the account's effective threshold from the tick's map. Reads
+        is the account's effective threshold from the tick's map and
+        ``weekly`` its weekly line (``_weekly_line``); left out, the weekly
+        line is the fleet's, ``settings.weekly_threshold``. Reads
         only ``self._models`` and the ``settings`` it is handed, never
         ``self.settings``: a tick snapshots its settings once, and the ranking
         helpers are exercised directly on bare engines."""
@@ -3314,12 +3406,13 @@ class AutoSwitchEngine:
                 value if isinstance(value, dict) else None, self._models
             ),
             line,
-            settings.weekly_threshold,
+            settings.weekly_threshold if weekly is _FLEET_WEEKLY else weekly,
             scale=settings.threshold,
         )
 
     def _room(
-        self, value: dict | str | None, settings: AutoSwitchSettings, line: float
+        self, value: dict | str | None, settings: AutoSwitchSettings, line: float,
+        weekly: object = _FLEET_WEEKLY,
     ) -> float | None:
         """Points left before this account's nearest line under the tick's
         lines (see ``lines.line_room``), or None when it reports no window.
@@ -3329,7 +3422,7 @@ class AutoSwitchEngine:
                 value if isinstance(value, dict) else None, self._models
             ),
             line,
-            settings.weekly_threshold,
+            settings.weekly_threshold if weekly is _FLEET_WEEKLY else weekly,
         )
 
     def _in_cooldown(self, state: dict) -> bool:
@@ -3444,7 +3537,7 @@ class AutoSwitchEngine:
         # lower than the new session global, and cadence follows the minimum.
         self.switcher.set_poll_policy_inputs(
             self._min_effective_threshold(),
-            self.settings.weekly_threshold,
+            self._min_effective_weekly(),
             self._models,
         )
 

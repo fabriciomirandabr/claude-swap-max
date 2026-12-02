@@ -803,6 +803,38 @@ class TestPinProxyServer:
             proxy.stop()
             upstream.stop()
 
+    def case_the_artifacts_mcp_endpoint_goes_out_as_the_pin(self, certdir):
+        """Regression, 2026-12-02: Claude Code 2.1.334 publishes through
+        `POST /api/artifacts/mcp` on the live login's bearer, a route the
+        table did not carry, so a session's artifact was filed under the
+        active account and the pinned one could not open it. The endpoint
+        leaves as the pin; the upload and pre-publish subtrees under it carry
+        an `x-upload-token` and no OAuth bearer, so whatever Authorization
+        they arrive with is left alone."""
+        from cswap_pin.proxy import PinProxy
+
+        upstream = _FakeUpstream(certdir)
+        proxy = PinProxy(
+            certdir=certdir,
+            pin_token_provider=lambda: "PIN-TOKEN",
+            upstream=("127.0.0.1", upstream.port),
+        )
+        proxy.start()
+        try:
+            for path, want in (
+                ("/api/artifacts/mcp", "Bearer PIN-TOKEN"),
+                ("/api/artifacts/mcp/upload/abc_DEF-123", "Bearer disk-token"),
+                ("/api/artifacts/mcp/pre-publish/abc_DEF-123",
+                 "Bearer disk-token"),
+            ):
+                status = _request_through_proxy(
+                    proxy.port, certdir / "ca.pem", path, bearer="disk-token")
+                assert status == 200, (path, status)
+                assert upstream.seen_auth == want, (path, upstream.seen_auth)
+        finally:
+            proxy.stop()
+            upstream.stop()
+
     def case_upstream_signed_by_foreign_ca_via_node_extra(self, certdir, tmp_path, monkeypatch):
         # Chained through CCF, the "upstream" presents CCF's cert, not the
         # real one. The proxy must trust whatever NODE_EXTRA_CA_CERTS names.
@@ -18739,6 +18771,12 @@ class TestAMisroutedSwapCannotKillASession:
              lambda n: "dead-token", ["Bearer dead-token"],
              ["relayed as the pin as 403"]),
             ("rotated-401", 401, "/api/oauth/files/abc/content",
+             lambda n: "stale-token" if n == 1 else "fresh-token",
+             ["Bearer stale-token", "Bearer fresh-token"],
+             ["retried-fresh", "relayed as the pin as 403"]),
+            ("mcp-dead", 403, "/api/artifacts/mcp", lambda n: "dead-token",
+             ["Bearer dead-token"] * 2, ["relayed as the pin"]),
+            ("mcp-rotated-401", 401, "/api/artifacts/mcp",
              lambda n: "stale-token" if n == 1 else "fresh-token",
              ["Bearer stale-token", "Bearer fresh-token"],
              ["retried-fresh", "relayed as the pin as 403"]),

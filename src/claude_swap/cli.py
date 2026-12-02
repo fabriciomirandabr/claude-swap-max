@@ -17,6 +17,7 @@ from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
     ACCOUNT_THRESHOLD_MAX,
     ACCOUNT_THRESHOLD_MIN,
+    normalize_account_threshold,
 )
 from claude_swap.identity import account_parts
 from claude_swap.printer import (
@@ -855,11 +856,12 @@ Examples:
 
 
 def _threshold_command(argv: list[str]) -> None:
-    """Handle `cswap threshold [NUM|EMAIL|ALIAS] [PCT] [--unset]`.
+    """Handle `cswap threshold [NUM|EMAIL|ALIAS] [PCT] [--weekly PCT] [--unset]`.
 
     With no arguments, prints the global `autoswitch.threshold` and every
     per-account override. Otherwise sets (or, with --unset, removes) one
-    account's own switch-away threshold. Pre-dispatched before the main parser
+    account's own switch-away threshold, and with --weekly its line for the
+    7d and per-model windows. Pre-dispatched before the main parser
     for the same reason as `alias`: the main parser's required
     mutually-exclusive group cannot hold a positional subcommand.
 
@@ -872,14 +874,18 @@ def _threshold_command(argv: list[str]) -> None:
             "Set, remove, or list a per-account switch-away threshold. The "
             "per-account value replaces autoswitch.threshold for that account "
             "only, so one shared account can reserve headroom without capping "
-            "the whole fleet."
+            "the whole fleet. While autoswitch.weeklyThreshold is set, PCT "
+            "moves only the account's 5-hour window: --weekly gives the "
+            "account its own line for the 7d and per-model windows."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"""
 Examples:
   cswap threshold 2 85
   cswap threshold user@example.com 99.9
-  cswap threshold 2 --unset           # back to the global default
+  cswap threshold 1 90 --weekly 90    # leave account 1 at 90% on every window
+  cswap threshold 1 --weekly 90       # only its 7d and per-model windows
+  cswap threshold 2 --unset           # both lines back to the global default
   cswap threshold                     # list the global default and overrides
 
 Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
@@ -901,16 +907,32 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
         ),
     )
     parser.add_argument(
-        "--unset", action="store_true", help="Remove the account's override"
+        "--weekly",
+        metavar="PCT",
+        help=(
+            "The account's own line for the 7d and per-model windows "
+            f"({ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g}); replaces "
+            "autoswitch.weeklyThreshold for that account only."
+        ),
+    )
+    parser.add_argument(
+        "--unset", action="store_true", help="Remove the account's overrides"
     )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     args = parser.parse_args(argv)
 
-    if args.unset and args.threshold:
+    if args.unset and (args.threshold or args.weekly):
         parser.error("--unset does not take a PCT argument")
     if args.unset and args.account is None:
         parser.error("NUM|EMAIL is required with --unset")
-    if args.account is not None and not args.unset and args.threshold is None:
+    if args.weekly is not None and args.account is None:
+        parser.error("NUM|EMAIL is required with --weekly")
+    if (
+        args.account is not None
+        and not args.unset
+        and args.threshold is None
+        and args.weekly is None
+    ):
         parser.error("PCT is required (or pass --unset to remove the override)")
 
     try:
@@ -921,9 +943,18 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
             _print_threshold_table(switcher)
             return
 
-        switcher.set_account_threshold(
-            args.account, None if args.unset else args.threshold
-        )
+        if args.weekly is not None:
+            normalize_account_threshold(args.weekly)
+        if args.threshold is not None:
+            normalize_account_threshold(args.threshold)
+        if args.unset or args.threshold is not None:
+            switcher.set_account_threshold(
+                args.account, None if args.unset else args.threshold
+            )
+        if args.unset or args.weekly is not None:
+            switcher.set_account_threshold(
+                args.account, None if args.unset else args.weekly, weekly=True
+            )
     except ValueError as e:
         # normalize_account_threshold's message; it always names the range.
         error(f"Error: {e}")
@@ -944,23 +975,36 @@ def _print_threshold_table(switcher: ClaudeAccountSwitcher) -> None:
     """
     from claude_swap.settings import load_settings
 
-    default = load_settings(switcher.backup_dir).threshold
+    settings = load_settings(switcher.backup_dir)
+    default = settings.threshold
     print(bolded("Switch-away thresholds:"))
-    print(f"  {dimmed('global default')}  {default:g}%")
+    print(
+        f"  {dimmed('global default')}  {default:g}%"
+        + (
+            f" · weekly {settings.weekly_threshold:g}%"
+            if settings.weekly_threshold is not None
+            else ""
+        )
+    )
 
     rows = sorted(
         (
-            (num, policy.threshold)
+            (num, policy.threshold, policy.weekly_threshold)
             for num, policy in switcher.account_policies().items()
-            if policy.threshold is not None
+            if policy.threshold is not None or policy.weekly_threshold is not None
         ),
         key=lambda row: (not row[0].isdigit(), int(row[0]) if row[0].isdigit() else 0),
     )
     if not rows:
         print(dimmed("  No per-account overrides set"))
         return
-    for num, value in rows:
-        print(f"  Account-{num}  {value:g}%")
+    for num, value, weekly in rows:
+        parts = []
+        if value is not None:
+            parts.append(f"{value:g}%")
+        if weekly is not None:
+            parts.append(f"weekly {weekly:g}%")
+        print(f"  Account-{num}  {' · '.join(parts)}")
 
 
 def _priority_command(argv: list[str]) -> None:
