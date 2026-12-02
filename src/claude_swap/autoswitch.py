@@ -19,15 +19,21 @@ still valid while a running Claude Code picks the new one up (this is what
 makes the macOS ~30s Keychain cache latency harmless). Candidates must sit
 below every one of their lines and beat the active account by
 ``hysteresis_pct`` points so two accounts hovering at a line never
-ping-pong, and a ``cooldown_seconds`` floor bounds the switch rate (bypassed
-only when the active account is hard at its limit). Physical questions —
+ping-pong, and a ``cooldown_seconds`` floor bounds the switch rate
+(``_COOLDOWN_TRIGGERS``; bypassed only when staying put is already a stop:
+the active account hard at its limit, or on a rate-limit hold). Physical questions —
 exhausted, at its limit, when does quota return — read the raw percentages. Before
 activation the target's token is *freshened* (refreshed if it expires within
 10 minutes — twice Claude Code's refresh buffer, so a running Claude Code's
 under-lock re-read sees a fresh token and aborts its own refresh); a target
 whose refresh token is dead gets quarantined instead of activated. When the
 active account's own usage becomes unreadable for ``unhealthy_ticks``
-consecutive ticks, the engine fails over to any healthy candidate.
+consecutive ticks, the engine fails over to any healthy candidate. An
+unreadable figure does not stop the account from working, so that failover
+waits out the cooldown like any other move, and when it leaves a reading its
+failing refreshes froze it never lands on a candidate frozen the same way
+(``_frozen_failover_targets``): with every usage check failing the engine
+holds instead of alternating between accounts.
 
 Cooldown and quarantine persist in ``<backup_root>/autoswitch_state.json``
 (so cron-driven ``cswap auto --once`` ticks behave across processes), mutated
@@ -155,6 +161,10 @@ HORIZON_HEADROOM_RATIO = 2.0
 # the no-return bar's release asks the account we left to have gained at least
 # this much.
 SPENT_HEADROOM_PCT = 3.0
+
+_COOLDOWN_TRIGGERS = frozenset(
+    {"proactive", "consume-first", "priority", "failback", "failover"}
+)
 
 
 def _all_above_margin_met(candidate_headroom: float, active_headroom: float) -> bool:
@@ -651,6 +661,27 @@ def _decision_usage(
     if current is not None and _active_reading_blind(entries.get(current), now):
         usage[current] = None
     return usage
+
+
+def _frozen_failover_targets(
+    entries: dict[str, UsageEntry], candidates: Sequence[str], now: float
+) -> list[str]:
+    """Candidates a failover off a blind active account must not land on.
+
+    Such a failover leaves an account because its failing refreshes froze its
+    reading (``_active_reading_blind``). A candidate whose reading is frozen
+    the same way becomes the active account on landing and reads as blind on
+    the very next tick, so the move shows the engine nothing new and
+    ``unhealthy_ticks`` checks later it fails over again. When every refresh
+    fails for one cause (the usage endpoint unreachable from this network),
+    that alternates the login between accounts for as long as the outage
+    lasts. These candidates are left out of the ranking, as one with no
+    readable usage is; the error kinds are not compared, because one outage
+    reports several (``timeout``, ``network``).
+    """
+    return [
+        num for num in candidates if _active_reading_blind(entries.get(num), now)
+    ]
 
 
 class AutoSwitchEngine:
@@ -1454,10 +1485,7 @@ class AutoSwitchEngine:
                 return TickOutcome.NO_ACTION
             trigger = "failover"
 
-        if (
-            trigger in ("proactive", "consume-first", "priority", "failback")
-            and self._in_cooldown(state)
-        ):
+        if trigger in _COOLDOWN_TRIGGERS and self._in_cooldown(state):
             self._emit(NoSwitchEvent(reason="cooldown"))
             return TickOutcome.NO_ACTION
 
@@ -1479,6 +1507,12 @@ class AutoSwitchEngine:
         standbys = set(self.switcher.standby_account_numbers())
         rankable = [n for n in oauth_candidates if n not in holds]
         held_peers = [n for n in oauth_candidates if n in holds]
+        frozen_peers: list[str] = []
+        if trigger == "failover":
+            blind_at = self.clock()
+            if _active_reading_blind(entries.get(current), blind_at):
+                frozen_peers = _frozen_failover_targets(entries, rankable, blind_at)
+                rankable = [n for n in rankable if n not in frozen_peers]
         # The no-return bar itself lives in `_rank` below: it is a statement
         # about the CHOICE, so it belongs where the choice is made rather than
         # in this census of what exists. See `_no_return_account` for the
@@ -1653,6 +1687,23 @@ class AutoSwitchEngine:
             now=decided_now,
             thresholds=thresholds,
         )
+
+        if frozen_peers and not ordered:
+            kinds = sorted({
+                entries[num].last_error or "error"
+                for num in (current, *frozen_peers)
+            })
+            self._emit(
+                NoSwitchEvent(
+                    reason="no-comparison",
+                    detail=(
+                        "the other accounts' usage checks are failing too "
+                        f"({', '.join(kinds)}); a switch would land on a "
+                        "reading as stale as this one"
+                    ),
+                )
+            )
+            return TickOutcome.BLOCKED
 
         if (trigger in ("consume-first", "failback") or priority_mode) and ordered:
             # Two-phase commit: the provisional pick may have ridden a
@@ -2964,12 +3015,7 @@ class AutoSwitchEngine:
         # state lock.
         with self._state_lock():
             state = self._read_state()
-            if trigger in (
-                "proactive",
-                "consume-first",
-                "priority",
-                "failback",
-            ) and self._in_cooldown(state):
+            if trigger in _COOLDOWN_TRIGGERS and self._in_cooldown(state):
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
 

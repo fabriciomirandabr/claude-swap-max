@@ -663,6 +663,85 @@ class TestDecisionTable:
         assert switch.trigger == "failover"
         assert harness.active_number() == 2
 
+    def test_failover_respects_the_cooldown(self, harness):
+        """An unreadable active account is not one at its limit: the failover
+        waits out the cooldown the previous switch started."""
+        harness.engine._mutate_state(
+            lambda s: s.update(lastSwitchAt=harness.clock())
+        )
+        usage = {"1": None, "2": _usage(10), "3": _usage(50)}
+        outcomes = []
+        for _ in range(3):
+            harness.clock.advance(60)
+            outcomes.append(harness.tick_with_usage(usage))
+        assert outcomes == [TickOutcome.NO_ACTION] * 3
+        assert harness.active_number() == 1
+        reasons = [e.reason for e in harness.events if isinstance(e, NoSwitchEvent)]
+        assert reasons == [
+            "active-usage-unknown", "active-usage-unknown", "cooldown"
+        ]
+        harness.clock.advance(300)
+        assert harness.tick_with_usage(usage) is TickOutcome.SWITCHED
+        switch = next(e for e in harness.events if isinstance(e, SwitchEvent))
+        assert switch.trigger == "failover"
+        assert harness.active_number() == 2
+
+    @staticmethod
+    def _frozen(pct: float, now: float, error: str = "timeout") -> UsageEntry:
+        """A reading the store still trusts while its refreshes keep failing."""
+        return UsageEntry(
+            last_good=_usage(pct), fetched_at=now - 900, age_s=900.0,
+            consecutive_failures=3, last_error=error, trust_extended=True,
+        )
+
+    def test_failover_off_a_frozen_reading_skips_candidates_frozen_the_same_way(
+        self, harness
+    ):
+        now = harness.clock.now
+        entries = {
+            "1": self._frozen(50, now),
+            "2": self._frozen(10, now, "network"),
+            "3": self._frozen(20, now),
+        }
+        outcomes = [harness.tick_with_entries(entries) for _ in range(5)]
+        assert outcomes == [
+            TickOutcome.NO_ACTION, TickOutcome.NO_ACTION,
+            TickOutcome.BLOCKED, TickOutcome.BLOCKED, TickOutcome.BLOCKED,
+        ]
+        assert harness.active_number() == 1
+        assert not any(isinstance(e, SwitchEvent) for e in harness.events)
+        held = [e for e in harness.events if isinstance(e, NoSwitchEvent)][-1]
+        assert held.reason == "no-comparison"
+        assert "failing too" in held.detail
+
+    def test_failover_off_a_frozen_reading_takes_a_candidate_that_still_reads(
+        self, harness
+    ):
+        now = harness.clock.now
+        entries = {
+            "1": self._frozen(50, now),
+            "2": self._frozen(10, now),
+            "3": _entry_for(_usage(20), now),
+        }
+        outcomes = [harness.tick_with_entries(entries) for _ in range(3)]
+        assert outcomes[-1] is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+    def test_an_active_with_no_reading_still_fails_over_to_a_frozen_candidate(
+        self, harness
+    ):
+        """Only a failover off a frozen reading refuses frozen candidates: an
+        active account with no reading at all gains one by moving."""
+        now = harness.clock.now
+        entries = {
+            "1": UsageEntry(),
+            "2": self._frozen(10, now, "http-429"),
+            "3": UsageEntry(),
+        }
+        outcomes = [harness.tick_with_entries(entries) for _ in range(3)]
+        assert outcomes[-1] is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
     def test_unmanaged_live_login_is_never_touched(self, temp_home):
         h = EngineHarness(temp_home)
         h.seed(1, "a@example.com")
@@ -1112,6 +1191,36 @@ class TestAdaptiveScheduler:
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
             "below-threshold"
         ]
+
+    @pytest.mark.parametrize("strategy", ["best", "consume-first"])
+    def test_an_outage_of_every_usage_check_never_switches(
+        self, temp_home, monkeypatch, strategy
+    ):
+        """Every account's usage check times out for two hours (the usage
+        endpoint unreachable from this network). The active reading goes
+        blind and every candidate's is frozen the same way, so no account is
+        a better place to be: the engine holds for the whole outage instead
+        of alternating between accounts every ``unhealthy_ticks`` checks."""
+        h = self._harness(temp_home, monkeypatch, strategy=strategy)
+        usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(60)
+        self._tick(h, counts, usage)
+        h.events.clear()
+        errors = {"1": "timeout", "2": "timeout", "3": "network"}
+        for _ in range(120):
+            h.clock.advance(60)
+            self._tick(h, counts, usage, errors)
+        switches = [
+            (e.from_ref["number"], e.to_ref["number"])
+            for e in h.events
+            if isinstance(e, SwitchEvent)
+        ]
+        assert switches == []
+        assert h.active_number() == 1
+        reasons = {e.reason for e in h.events if isinstance(e, NoSwitchEvent)}
+        assert "no-comparison" in reasons
 
     def test_a_non_429_ask_is_bounded_at_its_own_trust_ceiling(
         self, temp_home, monkeypatch
@@ -6101,6 +6210,7 @@ class TestAllAboveHeadroomDoesNotFlap:
             data = h.switcher._get_sequence_data()
             data["activeAccountNumber"] = 1
             h.switcher._write_json(h.switcher.sequence_file, data)
+            h.engine.state_path.unlink(missing_ok=True)
             h.make_live("a@example.com", 1)
 
             outcome = None
@@ -6191,6 +6301,7 @@ class TestAllAboveHeadroomDoesNotFlap:
             data = h.switcher._get_sequence_data()
             data["activeAccountNumber"] = 1
             h.switcher._write_json(h.switcher.sequence_file, data)
+            h.engine.state_path.unlink(missing_ok=True)
             h.make_live("a@example.com", 1)
 
             outcome = None
