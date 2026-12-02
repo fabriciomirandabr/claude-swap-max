@@ -361,7 +361,8 @@ class AutoScreen(Screen):
             )
             if acc.usage.sentinel is not None:
                 entry.append(
-                    f"  {data.sentinel_label(acc.usage.sentinel)}", style=palette.muted
+                    f"  {data.sentinel_label(acc.usage.sentinel, acc.number)}",
+                    style=palette.muted,
                 )
                 ranked.append((998.0, acc.number))
             elif binding is None:

@@ -25,7 +25,7 @@ from claude_swap.autoswitch import RECOVERY_HYSTERESIS_S
 from claude_swap.models import AccountSnapshot
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.snapshot_source import SnapshotSource
-from claude_swap.switcher import SENTINEL_NOTES, last_seen_note
+from claude_swap.switcher import last_seen_note, sentinel_note
 
 
 # ---------------------------------------------------------------------------
@@ -108,9 +108,9 @@ def order_accounts(
     return sorted(accounts, key=key)
 
 
-def sentinel_label(sentinel: str) -> str:
+def sentinel_label(sentinel: str, account_num: str | int | None = None) -> str:
     """The same wording ``cswap list`` prints for this sentinel state."""
-    return SENTINEL_NOTES.get(sentinel, sentinel)
+    return sentinel_note(sentinel, account_num)
 
 
 def window_pct(last_good: dict | None, key: str) -> float | None:

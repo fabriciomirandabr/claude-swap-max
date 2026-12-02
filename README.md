@@ -16,7 +16,7 @@ Claude Swap Max fixes that. Many accounts, one experience: it watches every acco
 - **Balanced weekly pacing.** The `balance` strategy spreads usage across accounts so none burns ahead of its reset.
 - **Desktop notifications** when the auto loop switches, quarantines an account, or runs out of room.
 
-On top of everything upstream [`claude-swap`](https://github.com/realiti4/claude-swap) already does: automatic switching, a live usage dashboard, parallel sessions per account, a separate weekly switch line (`--weekly-threshold`), priority tiers (`cswap priority`), backup and import.
+On top of everything upstream [`claude-swap`](https://github.com/realiti4/claude-swap) already does: automatic switching, a live usage dashboard with a usage bar per window, parallel sessions per account (`cswap run`, see [docs/session-mode.md](docs/session-mode.md)), a separate weekly switch line (`--weekly-threshold`), priority tiers (`cswap priority`), backup and import.
 
 ## Install
 
@@ -30,7 +30,7 @@ Use uv. The fixed proxy for Remote Control and Chrome is vendored in this repo, 
 
 ## Start in 3 steps
 
-1. **Add your accounts.** Log into Claude Code with one account and run `cswap add`. For the next one, log in with it (no `/logout` first, it can revoke the token of the account you leave) and run `cswap add` again.
+1. **Add your accounts.** Log into Claude Code with one account and run `cswap add`. For each other account run `cswap login`: it prints a sign-in link, you open it in a private window, sign in and paste the code back, and the account you are using stays active. Logging in with another account inside Claude Code and running `cswap add` works too (no `/logout` first, it can revoke the token of the account you leave).
 2. **Pin your main account.** `cswap list` shows the numbers. Then `cswap pin 1`: Remote Control, push, Artifacts and Chrome now live on account 1.
 3. **Let it switch for you.** `cswap auto` in a spare terminal.
 
@@ -53,6 +53,7 @@ cswap config set autoswitch.notify true
 - Chrome is proven with Claude Code 2.1.287. Anthropic does not document the browser bridge, so an update can change it.
 - A Remote Control session that is already open stays on the account that created it. Reconnect inside it (`/rc`, Disconnect, `/rc`) to move it.
 - Needs Claude Code logged in.
+- If several machines share your home directory, run cswap on only one of them at a time.
 
 ## Docs
 

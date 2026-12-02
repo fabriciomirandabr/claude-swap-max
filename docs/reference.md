@@ -50,13 +50,13 @@ cswap add
 
 ### Add more accounts
 
-Log in with another account, then:
-
 ```bash
-cswap add
+cswap login
 ```
 
-Do not run `/logout` first: current Claude Code may revoke the refresh token stored for the account you are leaving.
+This prints a sign-in link. Open it in a private window, sign in to the other account and paste the code back. A normal window that is already logged in to claude.ai would sign in that account again. The account you are using stays active. `cswap login --email me@x.com` pre-fills the address and `cswap login --sso` asks for an SSO sign-in.
+
+Logging in with another account inside Claude Code and running `cswap add` works too. Do not run `/logout` first: current Claude Code may revoke the refresh token stored for the account you are leaving.
 
 ### Switch accounts
 
@@ -113,7 +113,7 @@ cswap auto --strategy priority-consume-first   # your own tiers first, then soon
 - **A separate line for the weekly windows** (`--weekly-threshold 97`, or `cswap config set autoswitch.weeklyThreshold 97`): one threshold compared against the busiest window forces the same number on windows that want different ones — the 5-hour window recycles in hours (an overshoot costs one interrupted turn), while the weekly window is the budget (quota unspent before its reset is gone). With a weekly line, the 7-day window and any per-model window (`--model`) are judged against it and the threshold keeps governing the 5-hour window; every window is compared against its own line, so 7d 93% under a 97 line holds while 5h 95% under an 85 line switches, and the log names the window it measured (`7d 93% < 97%`). With a weekly line set, a per-account threshold override applies to the 5-hour window only.
 - Usage polling is adaptive — a couple of accounts per check, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s) — so API traffic stays flat no matter how many accounts you manage.
 - It fails safe: if a usage check errors it keeps trusting the last-known numbers while retries back off, and an expired token on an idle machine makes it hold rather than fail over (Claude Code refreshes the token on your next message).
-- An account whose refresh token has died is quarantined and reported until you either log in with it and re-run `cswap add --slot N`, or replace its stored credentials from a known-good export — a plain `cswap import backup.cswap` replaces dead-token slots on its own (`--force` is still required to replace other existing accounts; note a stale export can carry an already-superseded token). API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
+- An account whose refresh token has died is quarantined and reported until you either sign it in again with `cswap login N`, or replace its stored credentials from a known-good export — a plain `cswap import backup.cswap` replaces dead-token slots on its own (`--force` is still required to replace other existing accounts; note a stale export can carry an already-superseded token). API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
 - To hold an account out of rotation yourself — a work account you don't want touched, one you're resting — run `cswap disable <num|email>`; `cswap enable <num|email>` puts it back. Disabled accounts are skipped by auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies, but stay fully managed and remain a valid explicit `cswap switch <num|email>` target. They show a `(disabled)` marker in `cswap list`, in the [TUI](#interactive-dashboard-tui), and in the [menu bar](#menu-bar-macos) — both of which also let you toggle the state in place (TUI: menu → *Disable / enable account…*; menu bar: *Disable / enable account*).
 - **Per-account policy.** Two knobs let one account be spent differently from the rest. `cswap threshold <num|email> <pct>` gives that account its own switch-away line, used in place of the global one on both sides of a switch — the engine leaves an account when *its own* line is reached, and prefers to land on a candidate still under *its own*. It is a switch-away line, not a hard cap: as with the global threshold, when no candidate is under its line, or the active account hits its limit, auto-switch can still land on one that is past it rather than stall. `cswap standby <num|email>` holds an account in reserve, the "last man standing": auto-switch skips it while it can still move to any other account, and moves onto it only when it cannot. From there it does not wait for the standby to reach its own line — it hands back to a primary as soon as one is back under *its own* threshold, once the usual cooldown since the last switch has passed. Both are per-account overrides, not global settings, so an account you never touch keeps behaving exactly as it does today. `cswap threshold` with no arguments lists the global default and every override; the [TUI](#interactive-dashboard-tui) shows `th 85%` and `(standby)` badges beside the account. Clear either with `cswap threshold <num|email> --unset` or `cswap unstandby <num|email>`.
 
@@ -161,7 +161,9 @@ Defaults like the threshold and cooldown are configurable with `cswap config set
 
 ### Run multiple accounts at the same time (session mode)
 
-Launch Claude Code as a specific account in the current terminal only — every other terminal and the VS Code extension stay on your default account, so two accounts can work in parallel.
+Launch Claude Code as a specific account in the current terminal only — every other terminal and the VS Code extension stay on your default account, so two accounts can work in parallel. The exact rules (what is shared, tokens, what waits for a running session) are in [session-mode.md](session-mode.md).
+
+If several machines share your home directory, run cswap on only one of them at a time, counting a `cswap auto` or dashboard left running and any session started with `cswap run`.
 
 ```bash
 cswap run 2                     # launch Claude Code as account 2, here only
@@ -213,13 +215,13 @@ Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usag
 
 ### Refresh expired tokens
 
-If an account's token expires, log back into Claude Code with that account and re-run:
+If an account's login expires or its refresh token dies (auto-switch quarantines and reports such an account), sign it in again:
 
 ```bash
-cswap add
+cswap login 2
 ```
 
-This will update the stored credentials without creating a duplicate.
+This replaces the stored login without creating a duplicate, whether or not it is the account you are using.
 
 ### Other commands
 
@@ -230,6 +232,7 @@ cswap config                    # Show or edit settings (see Configuration below
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics
 cswap status                    # Show current account
+cswap login --email me@x.com    # Sign in to another account, pre-filling its address
 cswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
 cswap add --alias dev           # Add account and give it a short alias
 cswap remove 2                  # Remove an account
@@ -248,7 +251,7 @@ cswap alias 2 --unset           # Remove an account's alias
 cswap alias                     # List all aliases
 cswap move 2 1                  # Assign an account to a slot (relocates to an empty slot, swaps if taken)
 cswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
-cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with /login + `cswap add`)
+cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with `cswap login`)
 cswap tui                       # Interactive dashboard (also: bare `cswap`)
 cswap watch                     # Dashboard, opened on the live watch page
 cswap upgrade                   # Upgrade claude-swap to the latest version
@@ -372,7 +375,7 @@ Implemented in [cswap-pin](https://github.com/codeslake/cswap-pin) (Junyong Lee 
 
 ### Configuration
 
-Tool preferences live in `settings.json` in the backup root; `cswap config` reads and edits it with validation, so you never have to find the file or guess valid ranges.
+Tool preferences live in `settings.json` in the backup root; `cswap config` reads and edits it with validation, so you never have to find the file or guess valid ranges. To keep a `settings.json` under version control untouched, create an untracked `settings.local.json` beside it: it overrides `settings.json` and takes every settings write once it exists.
 
 <details>
 <summary>Commands & usage</summary>
@@ -389,6 +392,7 @@ cswap config set ui.showEmail false       # aliased accounts show by alias only 
 cswap config set ui.orgTag on             # org tag beside accounts: auto (default, only where accounts share an e-mail), on, off
 cswap config set usage.fableProbe true    # opt in: also a setup-token's Fable weekly limit, via a 1-token Fable request (needs usage.headerProbe)
 cswap config set ui.watchSort added       # watch page order: reset (default) = weekly window resetting soonest first, unknown/past reset last; added = slot order; press o on the watch page to toggle live (saves it as the new default)
+cswap config set usage.requestLog true    # opt in: log one line per usage request (slot, token tag, request id, cf-ray)
 cswap config unset autoswitch.threshold   # back to the default
 cswap config path                         # where settings.json lives
 ```

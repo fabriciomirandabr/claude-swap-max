@@ -8539,6 +8539,7 @@ class TestTheSpliceMustNotCostTheEngineItsActiveAccount:
         import json
 
         from claude_swap import switcher as _sw
+        from claude_swap.credentials import ActiveCredentials
 
         sw = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
         cfg = tmp_path / "claude.json"
@@ -8554,6 +8555,9 @@ class TestTheSpliceMustNotCostTheEngineItsActiveAccount:
         monkeypatch.setattr(
             "claude_swap.pin._pinned_email_now",
             lambda s: (pin_email, "org-1") if pin_email else None)
+        monkeypatch.setattr(
+            _sw.ClaudeAccountSwitcher, "_read_active_credentials",
+            lambda self: ActiveCredentials("", False), raising=False)
         return sw
 
     ROSTER = {"activeAccountNumber": 6, "accounts": {
@@ -9046,12 +9050,16 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
         """`cswap list` and its json payload both come from
         `_build_accounts_info`, so this is what the user is told."""
         from claude_swap import switcher as _sw
+        from claude_swap.credentials import ActiveCredentials
 
         roster = {"activeAccountNumber": 5, "accounts": {
             "1": {"email": "pinned@example.com", "organizationUuid": "org-1"},
             "5": {"email": "serving@example.com", "organizationUuid": "org-1"},
         }}
         sw = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
+        monkeypatch.setattr(
+            _sw.ClaudeAccountSwitcher, "_read_active_credentials",
+            lambda self: ActiveCredentials("", False), raising=False)
         monkeypatch.setattr(
             _sw.ClaudeAccountSwitcher, "_get_current_account",
             lambda self: ("pinned@example.com", "org-1"), raising=False)
@@ -9161,6 +9169,9 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # refused outright rather than un-spliced, because `accountUuid` is
             # recoverable from nowhere else.
             "switcher.py:add_account",
+            # Reads the config's account id beside `_live_login_identity`
+            # and trusts it only while the config names that same login.
+            "switcher.py:_store_sign_in",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "

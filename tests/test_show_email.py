@@ -273,7 +273,9 @@ class TestRemainingSurfaces:
         monkeypatch.setattr(switcher, "_live_login_identity", lambda: None)
         monkeypatch.setattr(
             manager, "setup_session",
-            lambda ident, share, share_history: (tmp_path, "1", "user@example.com"),
+            lambda ident, share, share_history, expected_identity=None: (
+                tmp_path, "1", "user@example.com"
+            ),
         )
         with pytest.raises(Stop):
             manager.run("1", [])

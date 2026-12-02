@@ -443,6 +443,7 @@ EXPECTED_WRITE_SITE_ROSTER: dict[tuple[str, str], int] = {
     ("switcher.py", "_adopt_session_credential_locked"): 1,
     ("switcher.py", "add_account"): 2,
     ("switcher.py", "add_account_from_token"): 2,
+    ("switcher.py", "_store_sign_in"): 2,
     ("switcher.py", "_fetch_active_usage"): 2,
     ("switcher.py", "_resync_rotated_backup"): 1,
     ("switcher.py", "_perform_switch_locked"): 1,
