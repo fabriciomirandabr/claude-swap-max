@@ -282,13 +282,16 @@ def account_header(
     plan_age: str | None,
     show_email: bool = True,
     hold_minutes: int | None = None,
+    usable_in: str | None = None,
 ) -> Text:
     """`` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra``: the number
     dim, the alias bold in the accent, the email muted (bold when there is
     no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without colour).
     With ``show_email`` off an aliased account keeps only its alias, as
     ``identity.account_parts`` decides; ``hold_minutes`` adds the
-    ``(on hold Nm)`` mark of an account on a rate-limit hold."""
+    ``(on hold Nm)`` mark of an account on a rate-limit hold.
+    ``usable_in`` (``cswap list --usable-first``) ends the line with
+    ``· usable in 40m`` for an account at its limit."""
     text = Text()
     text.append(f"{num:>3}  ", style="dim")
     name, mail, shown_tag = account_parts(alias, email, tag, show_email=show_email)
@@ -317,6 +320,8 @@ def account_header(
         text.append(subscription.plan_label(plan) or "", style=plan_style(plan, palette))
         if plan_age:
             text.append(f" ({plan_age})", style="dim")
+    if usable_in:
+        text.append(f"  · usable in {usable_in}", style=palette.muted)
     return text
 
 

@@ -227,10 +227,14 @@ This replaces the stored login without creating a duplicate, whether or not it i
 
 ```bash
 cswap run 2                     # Run an account in this terminal only (session mode)
+cswap rc 2 laptop -w            # Remote Control named laptop, each new session in its own git worktree
+cswap desktop 2                 # Open a Claude Desktop window for account 2 (macOS and Windows, experimental; see docs/desktop.md)
 cswap auto                      # Auto-switch when nearing rate limits (see above)
 cswap config                    # Show or edit settings (see Configuration below)
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics
+cswap list --usable-first       # Usable accounts first, then those at a limit by when they free up
+cswap tokens [--hours N]        # Tokens sent/received per account and prompt, from this computer's Claude Code logs
 cswap status                    # Show current account
 cswap login --email me@x.com    # Sign in to another account, pre-filling its address
 cswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
