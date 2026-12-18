@@ -116,6 +116,15 @@ MOVEMENT_DELTA_PCT = 1.0
 # (watch + menu bar + auto) drift apart instead of fetching in lockstep.
 JITTER_FRAC = 0.1
 
+# Hard cap on usage fetch attempts per account per trailing hour. It refuses
+# eligibility in ``usage_store._row_eligible`` whatever the caller (forced or
+# scheduled), on top of every cadence and backoff rule above. The endpoint
+# admits roughly 28-30 requests an hour per identity (see the module
+# docstring); the steady cadence stays well under it, so the cap only binds
+# during a burst.
+ATTEMPTS_PER_HOUR_MAX = 28
+ATTEMPT_WINDOW_S = 3600.0
+
 # Reaction to a 429 with ``Retry-After: 0`` (the saturated-window edge):
 # probe at most every 5 minutes (≤12/hour) so aging-out — up to ~30/hour —
 # outpaces the probing (used by the usage store's failure backoff)...

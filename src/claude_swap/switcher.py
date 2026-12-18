@@ -13,6 +13,7 @@ import shutil
 import threading
 import sys
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -734,6 +735,7 @@ class ClaudeAccountSwitcher:
         # account in a long-lived process warns afresh and distinct
         # conditions don't suppress each other's warning.
         self._provenance_warned: set[tuple[str, str, str]] = set()
+        self._lapsed_noted: set[tuple[str, float]] = set()
 
         # Definitive ownership verdicts for credential lineages, keyed by
         # _lineage_key (slot, caller email, stored email, org, uuid,
@@ -1576,19 +1578,22 @@ class ClaudeAccountSwitcher:
         be activated without re-adding the account. Tolerates stale sequence
         entries that reference a removed account record.
         """
+        return bool(self._switchable_credentials(account_num))
+
+    def _switchable_credentials(self, account_num: str) -> str:
+        """The stored credentials of a switchable slot, else ``""``."""
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(str(account_num))
         if not record:
-            return False
+            return ""
         email = record.get("email", "")
         # Eligibility only (the snapshot's `switchable` flag, rotation
         # candidates): served from the display read cache. Every activation
         # path re-reads the backup fresh before using it.
-        if not self._read_account_credentials(str(account_num), email, cached=True):
-            return False
-        if not self._read_account_config(str(account_num), email):
-            return False
-        return True
+        creds = self._read_account_credentials(str(account_num), email, cached=True)
+        if not creds or not self._read_account_config(str(account_num), email):
+            return ""
+        return creds
 
     def _config_naming_slot(
         self, config: str, account_num: str, email: str
@@ -2804,6 +2809,22 @@ class ClaudeAccountSwitcher:
             for num, entry in self._usage_store.entries(identities).items()
         }
 
+    def record_usage_headers(self, num: str, headers: Mapping[str, str]) -> bool:
+        """Entry point for the pin: record the 5h/7d windows a ``/v1/messages``
+        reply's rate-limit headers carry for slot ``num``. No fetch and no
+        credential access; the slot's roster identity is read from disk. See
+        ``UsageStore.record_header_reading`` for what is merged, what stays as
+        stored and when the reading counts as fresh. False, with nothing
+        recorded, for an unknown slot or a reading the store declines."""
+        data = self._get_sequence_data() or {}
+        info = data.get("accounts", {}).get(str(num))
+        if info is None:
+            return False
+        identity = (info.get("email", ""), info.get("organizationUuid", "") or "")
+        return self._usage_store.record_header_reading(
+            str(num), {str(num): identity}, headers, self._poll_policy_inputs()[2]
+        )
+
     def set_poll_policy_inputs(
         self,
         threshold: float,
@@ -2869,18 +2890,44 @@ class ClaudeAccountSwitcher:
     def switchable_account_numbers(self) -> list[str]:
         """Account numbers in rotation order eligible for automatic selection.
 
-        Excludes slots without usable stored backups and slots the user has
-        disabled (``cswap disable``). Disabled slots stay managed and remain
-        valid explicit ``cswap switch <num|email>`` targets — they are only
-        held out of automatic rotation and the usage-aware strategies.
+        Excludes slots without usable stored backups, slots whose stored login
+        has passed its end (``refreshTokenExpiresAt``; one without a recorded
+        end stays) and slots the user has disabled (``cswap disable``). The
+        live slot is never dropped for its stored end. Disabled and lapsed
+        slots stay managed and remain valid explicit
+        ``cswap switch <num|email>`` targets — they are only held out of
+        automatic rotation and the usage-aware strategies.
         """
         data = self._get_sequence_data() or {}
-        return [
-            str(num)
-            for num in data.get("sequence", [])
-            if self._account_is_switchable(str(num))
-            and not self._disabled_from_data(data, str(num))
-        ]
+        live_slot: str | None = None
+        live_slot_read = False
+        numbers: list[str] = []
+        for raw in data.get("sequence", []):
+            num = str(raw)
+            if self._disabled_from_data(data, num):
+                continue
+            creds = self._switchable_credentials(num)
+            if not creds:
+                continue
+            ended_at = oauth.login_expires_at_epoch(creds)
+            if ended_at is not None and ended_at <= time.time():
+                if not live_slot_read:
+                    identity = self._live_login_identity(ask_server=False)
+                    live_slot = (
+                        self._active_slot(data, identity)[0] if identity else None
+                    )
+                    live_slot_read = True
+                if num != live_slot:
+                    if (num, ended_at) not in self._lapsed_noted:
+                        self._lapsed_noted.add((num, ended_at))
+                        self._logger.warning(
+                            "Account-%s's stored login has ended; automatic "
+                            "selection skips it. Run: cswap login %s",
+                            num, num,
+                        )
+                    continue
+            numbers.append(num)
+        return numbers
 
     @staticmethod
     def _disabled_from_data(data: dict, account_num: str) -> bool:
@@ -3406,7 +3453,12 @@ class ClaudeAccountSwitcher:
         under the slot lock, POST outside it, then CAS on the refresh-token
         fingerprint and either persist or stash. A grant the live login also
         holds is not POSTed (``live-login``): its successor would reach the
-        backup only. A consumed generation is
+        backup only. Neither is the grant of a slot whose stored login is an
+        earlier generation of the live login (``_live_credential_is``, by the
+        lineage stamp): Claude Code already spent it, the token endpoint
+        answers ``invalid_grant``, and the strike would quarantine the
+        account that is signed in. The live store decides this, not the
+        roster's ``activeAccountNumber``. A consumed generation is
         never discarded — a stash is adopted by the next pass — and the gate
         never raises after the grant is consumed, since callers run in the
         never-raises collect pass.
@@ -3675,7 +3727,7 @@ class ClaudeAccountSwitcher:
                 "refresh to the next pass.", account_num,
             )
             return oauth.RefreshOutcome(None, "transient")
-        if live_holds:
+        if live_holds or self._live_credential_is(account_num, email) is True:
             # A grant the live login also holds is Claude Code's to renew.
             # This gate saves the successor to the slot's backup only, so
             # POSTing it leaves the live store on a spent refresh token, which
@@ -4762,11 +4814,6 @@ class ClaudeAccountSwitcher:
 
         NEVER RAISES: it runs on the path that answers "who is logged in".
         """
-        def _oauth(blob):
-            if isinstance(blob, str):
-                blob = json.loads(blob)
-            return ((blob or {}).get("claudeAiOauth") or {})
-
         # THE STORE FIRST, the plaintext file second. On macOS the live
         # credential may be in the Keychain with no file at all, and the file
         # read then raises -- so this answered None on every call, and the
@@ -4795,11 +4842,30 @@ class ClaudeAccountSwitcher:
         try:
             if raw is None:
                 raw = get_credentials_path().read_text(encoding="utf-8")
-            live = _oauth(json.loads(raw))
+            mine = self.read_account_credentials(num, email)
         except Exception:  # noqa: BLE001 — unreadable is not a mismatch
             return None
+        return self._same_login_lineage(raw, mine)
+
+    @staticmethod
+    def _same_login_lineage(one, other) -> "bool | None":
+        """Whether two stored logins are generations of one sign-in.
+
+        The comparison behind `_live_credential_is`, for a caller that
+        already holds both blobs. True on either token being equal, or on
+        the lineage stamp (``refreshTokenExpiresAt``) agreeing to within
+        `_LINEAGE_STAMP_JITTER_MS`. False when both were read and neither
+        holds. None when either is not a readable OAuth login, which is not
+        a mismatch. Never raises.
+        """
+        def _oauth(blob):
+            if isinstance(blob, str):
+                blob = json.loads(blob)
+            return ((blob or {}).get("claudeAiOauth") or {})
+
         try:
-            mine = _oauth(self.read_account_credentials(num, email))
+            live = _oauth(one)
+            mine = _oauth(other)
         except Exception:  # noqa: BLE001 — unreadable is not a mismatch
             return None
         if not live or not mine:
@@ -4866,15 +4932,28 @@ class ClaudeAccountSwitcher:
         The config decides (``_live_identity_matches``) when the ids settle
         nothing: a login without them, an empty or non-OAuth store, a slot
         with no recorded uuid.
+
+        Ids that name the pinned account without its stored login sharing
+        the lineage (``_login_ids_owner``) are not evidence, and the config
+        names the pin too. The slot's own stored login then decides: the
+        login is the slot's when the two share a lineage and is not when
+        they do not, and the config is asked only when the stored login
+        cannot be read.
         """
-        ids = oauth.login_account_ids(live)
-        if ids:
+        if oauth.login_account_ids(live):
             data = self._get_sequence_data() or {}
-            owner = self._slot_for_login_ids(data, *ids)
+            ids, owner, doubted = self._login_ids_owner(data, live)
             if owner is not None:
                 return owner == str(account_num)
+            if doubted:
+                shared = self._same_login_lineage(
+                    live,
+                    self._read_account_credentials(str(account_num), email),
+                )
+                if shared is not None:
+                    return shared
             account = data.get("accounts", {}).get(str(account_num), {})
-            if self._login_ids_fit_slot(account, *ids) is False:
+            if ids and self._login_ids_fit_slot(account, *ids) is False:
                 return False
         return self._live_identity_matches(email, org_uuid)
 
@@ -5036,6 +5115,54 @@ class ClaudeAccountSwitcher:
             ]
         return fits[0] if len(fits) == 1 else None
 
+    def _login_ids_owner(
+        self, data: dict, credentials: str, *, cached: bool = False
+    ) -> "tuple[tuple[str, str] | None, str | None, bool]":
+        """``(ids, owner, doubted)``: the account ids a login carries
+        (``oauth.login_account_ids``), the slot they name, and whether they
+        were set aside because a pin may have written them.
+
+        While an account is pinned, Claude Code's profile request is answered
+        by the pin proxy as the pinned account (cswap-pin ``proxy.py``, the
+        ``/api/oauth/profile`` rewrite), and Claude Code copies that answer's
+        ids into the login it stores. Seen on one host: a Keychain login
+        holding one slot's tokens and the pinned slot's ids. So ids that name
+        the pinned slot say nothing alone. They stand when that slot's stored
+        login shares the login's lineage (``_same_login_lineage``), which is
+        the pinned account signed in. Otherwise ``ids`` and ``owner`` come
+        back None with ``doubted`` True, and the caller decides from lineage
+        and the config as it does for a login without ids.
+
+        Ids that name any other slot, or none, are returned as they are.
+        ``cached`` picks the read of the pinned slot's stored login, as in
+        ``_active_slot``.
+        """
+        ids = oauth.login_account_ids(credentials)
+        if not ids:
+            return None, None, False
+        owner = self._slot_for_login_ids(data, *ids)
+        if owner is None or owner != self._pinned_slot(data):
+            return ids, owner, False
+        stored = self._read_account_credentials(
+            owner, data.get("accounts", {}).get(owner, {}).get("email", ""),
+            cached=cached,
+        )
+        if self._same_login_lineage(credentials, stored) is True:
+            return ids, owner, False
+        return None, None, True
+
+    def _pinned_slot(self, data: dict) -> str | None:
+        """The slot of the pinned account, or None when nothing is pinned,
+        the pin record cannot be read, or the account is not in ``data``."""
+        try:
+            from claude_swap import pin as _pin
+            pinned = _pin.pinned_identity(self)
+        except Exception:  # noqa: BLE001 — an optional extra cannot decide this
+            return None
+        if pinned is None:
+            return None
+        return self._find_account_slot(data, *pinned)
+
     def _active_slot(
         self, data: dict, identity: tuple[str, str], *, cached: bool = True
     ) -> tuple[str | None, ActiveCredentials | None]:
@@ -5060,6 +5187,11 @@ class ClaudeAccountSwitcher:
         A slot the ids rule out is never the answer, whatever its backup or
         the label says. The answer is None when that leaves no slot: the
         login is then not a managed account's.
+
+        Ids a pin may have written are not asked (``_login_ids_owner``).
+        Step 2 then also counts a backup one renewal behind the login, by
+        its lineage stamp: with the ids set aside it is the only local
+        evidence of whose login this is.
 
         The label alone answers when the live store cannot be read for
         certain (a read error, nothing stored, or a Keychain failure that a
@@ -5087,11 +5219,10 @@ class ClaudeAccountSwitcher:
         if not live or active.keychain_unavailable or active.degraded:
             return label_slot, active
         ruled_out: set[str] = set()
-        ids = oauth.login_account_ids(live)
+        ids, owner, doubted = self._login_ids_owner(data, live, cached=cached)
+        if owner is not None:
+            return owner, active
         if ids:
-            owner = self._slot_for_login_ids(data, *ids)
-            if owner is not None:
-                return owner, active
             ruled_out = {
                 num for num, account in accounts.items()
                 if self._login_ids_fit_slot(account, *ids) is False
@@ -5102,7 +5233,11 @@ class ClaudeAccountSwitcher:
             backup = self._read_account_credentials(
                 num, accounts[num].get("email", ""), cached=cached
             )
-            return bool(backup) and (
+            if not backup:
+                return False
+            if doubted:
+                return self._same_login_lineage(live, backup) is True
+            return (
                 backup == live
                 or oauth.credential_fingerprint(backup) == fingerprint
             )
@@ -10672,11 +10807,11 @@ class ClaudeAccountSwitcher:
 
         A lineage that a collect pass in this process already found not to
         be this slot's stays ``"known-foreign"``, unless the ids name its
-        owner. A login without ids, or one whose ids settle nothing because
-        this slot records no uuid, gets :meth:`_verdict_without_identity`.
+        owner. A login without ids, one whose ids settle nothing because
+        this slot records no uuid, or one whose ids a pin may have written
+        (``_login_ids_owner``) gets :meth:`_verdict_without_identity`.
         """
-        ids = oauth.login_account_ids(original_creds)
-        owner = self._slot_for_login_ids(data, *ids) if ids else None
+        ids, owner, _ = self._login_ids_owner(data, original_creds)
         if owner is not None and owner != current_account:
             return self._foreign_verdict(owner, original_creds, data)
         if self._probe_verdicts.get(

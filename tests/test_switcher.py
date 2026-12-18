@@ -841,6 +841,131 @@ class TestActiveSlotFromLogin:
         assert ClaudeAccountSwitcher._find_account_slot({}, "user@example.com", "") is None
 
 
+class TestLoginIdsUnderAPin:
+    """Under a pin the ids inside the live login are the pinned account's,
+    whoever signed in: Claude Code copies them from a profile the pin proxy
+    answers as the pinned account. They name a slot only when that slot's
+    stored login is the live login's lineage.
+
+    Slot 1 is pinned and the config names it, as a splice leaves it."""
+
+    _EMAILS = {"1": "account1@example.com", "4": "account4@example.com"}
+    _STAMPS = {"1": 1_900_000_000_000, "4": 1_900_600_000_000}
+
+    @staticmethod
+    def _login(refresh: str, stamp: int, account_uuid: str | None = None) -> str:
+        blob: dict = {
+            "accessToken": f"at-{refresh}",
+            "refreshToken": refresh,
+            "expiresAt": 9_999_999_999_000,
+            "refreshTokenExpiresAt": stamp,
+        }
+        if account_uuid is not None:
+            blob["accountUuid"] = account_uuid
+            blob["organizationUuid"] = ""
+        return json.dumps({"claudeAiOauth": blob})
+
+    def _switcher(
+        self, monkeypatch, live: str, *, recorded: str = "4"
+    ) -> tuple[ClaudeAccountSwitcher, dict]:
+        from claude_swap import pin as _pin
+
+        data = {
+            "activeAccountNumber": int(recorded),
+            "lastUpdated": "2024-01-01T00:00:00Z",
+            "sequence": [1, 4],
+            "accounts": {
+                num: {
+                    "email": email,
+                    "uuid": f"uuid-{num}",
+                    "organizationUuid": "",
+                    "added": "2024-01-01T00:00:00Z",
+                }
+                for num, email in self._EMAILS.items()
+            },
+        }
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, data)
+        for num, email in self._EMAILS.items():
+            s._store._write_account_credentials(
+                num, email, self._login(f"rt-stored-{num}", self._STAMPS[num]),
+                attributed=True,
+            )
+        cfg = s._get_claude_config_path()
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        s._write_json(cfg, {"oauthAccount": {
+            "emailAddress": self._EMAILS["1"],
+            "accountUuid": "uuid-1",
+            "organizationUuid": "",
+            "organizationName": "",
+        }})
+        s._store._write_active_credentials_file(live)
+        monkeypatch.setattr(
+            _pin, "pinned_identity", lambda _s: (self._EMAILS["1"], "")
+        )
+        return s, data
+
+    def _slot_4_login_with_the_pins_ids(self) -> str:
+        return self._login("rt-renewed-4", self._STAMPS["4"] + 300, "uuid-1")
+
+    def test_the_pins_ids_on_another_slots_login_do_not_name_the_pin(
+        self, temp_home, monkeypatch
+    ):
+        s, _ = self._switcher(monkeypatch, self._slot_4_login_with_the_pins_ids())
+        assert s.current_account_number() == "4"
+
+    def test_lineage_names_the_slot_when_the_roster_is_behind(
+        self, temp_home, monkeypatch
+    ):
+        """The roster records the pinned slot and nothing answers for the
+        login but slot 4's backup, one renewal behind it."""
+        s, _ = self._switcher(
+            monkeypatch, self._slot_4_login_with_the_pins_ids(), recorded="1"
+        )
+        with patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+            assert s.current_account_number() == "4"
+
+    def test_the_pins_ids_do_not_make_the_login_the_pinned_slots(
+        self, temp_home, monkeypatch
+    ):
+        live = self._slot_4_login_with_the_pins_ids()
+        s, _ = self._switcher(monkeypatch, live)
+        assert s._live_login_is_slots(live, "1", self._EMAILS["1"], "") is False
+        assert s._live_login_is_slots(live, "4", self._EMAILS["4"], "") is True
+
+    def test_the_switch_verdict_does_not_send_the_login_to_the_pinned_slot(
+        self, temp_home, monkeypatch
+    ):
+        live = self._slot_4_login_with_the_pins_ids()
+        s, data = self._switcher(monkeypatch, live)
+        kind, slot = s._verdict_without_lookup("4", self._EMAILS["4"], live, data)
+        assert slot != "1"
+        assert kind not in ("foreign", "foreign-synced", "alien")
+
+    def test_a_pinned_account_that_is_signed_in_stays_the_owner(
+        self, temp_home, monkeypatch
+    ):
+        """The roster records slot 4 while the pinned account's own login,
+        renewed since its backup, is live: the ids are true here, and slot 4
+        must not be given a login that is slot 1's."""
+        live = self._login("rt-renewed-1", self._STAMPS["1"] + 300, "uuid-1")
+        s, data = self._switcher(monkeypatch, live)
+        assert s._active_slot(data, (self._EMAILS["1"], ""))[0] == "1"
+        assert s._live_login_is_slots(live, "1", self._EMAILS["1"], "") is True
+        assert s._live_login_is_slots(live, "4", self._EMAILS["4"], "") is False
+
+    def test_a_new_sign_in_under_the_pin_is_not_the_recorded_slots(
+        self, temp_home, monkeypatch
+    ):
+        """No stored login shares the lineage, so nothing local says whose it
+        is; the recorded slot does not get it on the config's word."""
+        live = self._login("rt-new-sign-in", 1_950_000_000_000, "uuid-1")
+        s, _ = self._switcher(monkeypatch, live)
+        assert s._live_login_is_slots(live, "4", self._EMAILS["4"], "") is False
+        assert s._live_login_is_slots(live, "1", self._EMAILS["1"], "") is False
+
+
 class TestPlatformDetection:
     """Test platform detection."""
 
@@ -3174,6 +3299,63 @@ class TestUsageFetchStamps:
         stamps = switcher.usage_fetch_stamps()
         assert stamps["1"] is not None
         assert stamps["2"] is None
+
+
+class TestRecordUsageHeaders:
+    """The pin-facing entry point: a slot number and the reply's headers."""
+
+    _HEADERS = {
+        "anthropic-ratelimit-unified-5h-utilization": "0.3",
+        "anthropic-ratelimit-unified-7d-utilization": "0.1",
+    }
+
+    def _switcher(self, temp_home, sample_sequence_data):
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        return switcher
+
+    def test_slot_number_alone_resolves_identity_and_records(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        switcher = self._switcher(temp_home, sample_sequence_data)
+
+        assert switcher.record_usage_headers("1", self._HEADERS) is True
+
+        entry = UsageStore(switcher.backup_dir / "cache").entries(
+            {"1": ("account1@example.com", "")}
+        )["1"]
+        assert entry.last_good["five_hour"]["pct"] == pytest.approx(30.0)
+        assert entry.attempts_in_window == 0
+
+    def test_unknown_slot_records_nothing(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        switcher = self._switcher(temp_home, sample_sequence_data)
+        assert switcher.record_usage_headers("9", self._HEADERS) is False
+
+    def test_a_configured_model_keeps_the_endpoint_in_charge(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        switcher = self._switcher(temp_home, sample_sequence_data)
+        store = UsageStore(switcher.backup_dir / "cache")
+        identities = {"1": ("account1@example.com", "")}
+        scoped = [{"name": "Fable", "pct": 40.0}]
+        store.record(
+            {"1": FetchRecord(usage={
+                "five_hour": {"pct": 5.0}, "seven_day": {"pct": 5.0}, "scoped": scoped,
+            })},
+            identities,
+        )
+        fetched = store.entries(identities)["1"].fetched_at
+        switcher.set_poll_policy_inputs(90.0, None, ("Fable",))
+
+        assert switcher.record_usage_headers("1", self._HEADERS) is True
+
+        entry = store.entries(identities)["1"]
+        assert entry.last_good["five_hour"]["pct"] == pytest.approx(30.0)
+        assert entry.last_good["scoped"] == scoped
+        assert entry.fetched_at == fetched
 
 
 @pytest.fixture
@@ -15082,6 +15264,33 @@ class TestConsumeGate:
         assert result.credentials is None
         assert result.consumed_fp == oauth.credential_fingerprint(self._OLD)
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
+
+    def test_gate_leaves_a_grant_the_live_login_has_renewed_past(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """Claude Code renewed the live login and the backup was not resynced,
+        so the backup's grant is the spent one. Both tokens differ; the
+        lineage stamp says it is one sign-in. A POST here is answered
+        ``invalid_grant`` and strikes an account that is signed in."""
+        stamp = 1_900_000_000_000
+        behind = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-old", "refreshToken": "rt-old",
+            "expiresAt": 1000, "refreshTokenExpiresAt": stamp,
+        }})
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", behind)
+        s._write_credentials(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-live", "refreshToken": "rt-live",
+            "expiresAt": 9999999999000, "refreshTokenExpiresAt": stamp + 300,
+        }}))
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
+            result = s.consume_backup_grant("1", "test@example.com", behind)
+
+        post.assert_not_called()
+        assert result.error == "live-login"
+        assert result.credentials is None
+        assert s._read_account_credentials("1", "test@example.com") == behind
 
     def test_gate_refreshes_when_the_live_login_is_another_grant(
         self, temp_home: Path, sample_sequence_data: dict

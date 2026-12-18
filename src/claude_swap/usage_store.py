@@ -31,13 +31,16 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from claude_swap.locking import FileLock
 from claude_swap import oauth
 from claude_swap.poll_policy import (
+    ATTEMPT_WINDOW_S,
+    ATTEMPTS_PER_HOUR_MAX,
+    CANDIDATE_MAX_INTERVAL_S,
     EDGE_BACKOFF_S,
     EXHAUSTED_INTERVAL_S,
     JITTER_FRAC,
@@ -49,6 +52,9 @@ from claude_swap.poll_policy import (
 from claude_swap.settings import atomic_write_json
 
 SCHEMA_VERSION = 2
+
+HEADER_RESET_TOLERANCE_S = 60.0
+ATTEMPT_FUTURE_SKEW_S = 60.0
 
 # Freshness is the reader's judgment per purpose, not a global TTL.
 # SERVE_TTL_S (re-exported from poll_policy — fresher than this → serve
@@ -319,6 +325,9 @@ class UsageEntry:
     # import-usage``) keeps every collector off this slot. Appended for the
     # same positional compatibility as ``claim_until``.
     held_until: float | None = None
+    # Attempts still inside the trailing ATTEMPT_WINDOW_S: the count
+    # ``_row_eligible`` refuses ``reserve`` on at ATTEMPTS_PER_HOUR_MAX.
+    attempts_in_window: int = 0
 
     def fresh(self, now: float, ttl: float = SERVE_TTL_S) -> bool:
         return self.fetched_at is not None and (now - self.fetched_at) <= ttl
@@ -465,6 +474,8 @@ def due_candidate(
             continue
         if entry.sentinel is not None:
             continue
+        if entry.attempts_in_window >= ATTEMPTS_PER_HOUR_MAX:
+            continue  # reserve() would refuse it too
         if entry.token_dead():
             continue  # dead refresh-token: quarantined, needs a re-login
         if entry.in_backoff(now):
@@ -1028,6 +1039,7 @@ class UsageStore:
                 trust_extended=trust_extended,
                 claim_until=claim_until,
                 held_until=held_until,
+                attempts_in_window=len(_pruned_attempts(row, now)),
             )
         return out
 
@@ -1087,7 +1099,11 @@ class UsageStore:
         fetch; the re-check under the lock closes that window. Eligibility:
         not quarantined (dead token), not in failure backoff, not held for
         another machine's reading (:meth:`adopt`), not claimed within
-        ``CLAIM_TTL_S``, and then by caller mode —
+        ``CLAIM_TTL_S``, not already holding ``ATTEMPTS_PER_HOUR_MAX``
+        attempts inside the trailing ``ATTEMPT_WINDOW_S`` (the row's own
+        ``attempts`` ledger, stamped with ``now`` here on a win; it binds in
+        every caller mode below, forced or scheduled), and then by caller
+        mode —
 
         - ``respect_plans=True`` (on-demand callers: list/status/switch,
           dashboards): the entry must be stale (older than ``SERVE_TTL_S``)
@@ -1133,6 +1149,7 @@ class UsageStore:
                         continue
                 claim_id = uuid.uuid4().hex
                 row["lastAttemptAt"] = now
+                row["attempts"] = _pruned_attempts(row, now) + [now]
                 row["claimId"] = claim_id
                 row["claimUntil"] = now + CLAIM_TTL_S
                 won[num] = claim_id
@@ -1328,6 +1345,133 @@ class UsageStore:
         self._mutate(identities, readings.keys(), apply)
         return adopted
 
+    def record_header_reading(
+        self,
+        num: str,
+        identities: dict[str, Identity],
+        headers: Mapping[str, str],
+        models: tuple[str, ...] = (),
+    ) -> bool:
+        """Merge the 5h/7d windows a ``/v1/messages`` reply's rate-limit
+        headers carry (:func:`oauth.parse_unified_ratelimit_headers`) into the
+        stored reading: no fetch, free on a request that already went out.
+
+        Not an attempt: the attempt ledger, the failure and backoff fields and
+        the refusal strikes are never touched, since a header reading says
+        nothing about whether the next real fetch will succeed. Every stored
+        window the headers do not carry (per-model, spend, a missing 5h) stays
+        as stored.
+
+        The reading is trusted as fresh (``fetchedAt`` moves, and
+        ``nextPollAt`` is raised to ``lastAttemptAt + CANDIDATE_MAX_INTERVAL_S``,
+        never pulled earlier) only when it is complete for the decision: it
+        carries the 7d window and the 5h window the row has stored, and no
+        per-model window is configured in ``models``. Otherwise the numbers
+        are merged but the endpoint's own freshness and schedule stand, so a
+        per-model decision keeps depending on a fetch.
+
+        Records nothing and returns False for a reply with no usable window,
+        for a row carrying an auth strike or any endpoint failure other than
+        ``http-429`` (the usage endpoint's own budget says nothing about the
+        account), and, when ``models`` is configured, for a row with no stored
+        reading to merge into.
+
+        Each window merges on its own (:func:`_merge_header_window`): a header
+        window from an older reset period, or from the same period with a
+        lower utilization, is a late reply and is ignored; a header with no
+        reset keeps the stored ``resets_at``. The reading counts as fresh only
+        when no window was ignored, and a call that ignores every window
+        records nothing and returns False. With ``models`` configured the
+        headers' per-model windows are not merged: the endpoint's own reading
+        carries the spent and ``probe_after`` state the headers lack.
+        """
+        try:
+            reading = oauth.build_usage_result(
+                oauth.parse_unified_ratelimit_headers(headers)
+            )
+        except ValueError:
+            return False
+        windows = {
+            key: reading[key]
+            for key in ("five_hour", "seven_day")
+            if reading and isinstance(reading.get(key), dict)
+            and isinstance(reading[key].get("pct"), (int, float))
+        }
+        if not windows:
+            return False
+        scoped = [] if models else (reading or {}).get("scoped") or []
+        recorded = False
+
+        def apply(_num: str, row: dict) -> None:
+            nonlocal recorded
+            if int(row.get("authDeadStrikes") or 0) > 0 or (
+                int(row.get("consecutiveFailures") or 0) > 0
+                and row.get("lastError") != "http-429"
+            ):
+                return
+            stored = row.get("lastGood")
+            if models and not isinstance(stored, dict):
+                return
+            now = self.clock()
+            last_good = dict(stored) if isinstance(stored, dict) else {}
+            accepted = {}
+            ignored = False
+            for key, window in windows.items():
+                merged = _merge_header_window(window, last_good.get(key))
+                if merged is None:
+                    ignored = True
+                else:
+                    accepted[key] = merged
+            stored_scoped = [
+                s for s in last_good.get("scoped") or [] if isinstance(s, dict)
+            ]
+            stored_by_name = {
+                str(s.get("name", "")).lower(): s for s in stored_scoped
+            }
+            accepted_scoped = []
+            for item in scoped:
+                merged = _merge_header_window(
+                    item, stored_by_name.get(item["name"].lower())
+                )
+                if merged is None:
+                    ignored = True
+                else:
+                    accepted_scoped.append(merged)
+            if not accepted and not accepted_scoped:
+                return
+            recorded = True
+            complete = (
+                not models
+                and not ignored
+                and "seven_day" in windows
+                and ("five_hour" in windows or "five_hour" not in last_good)
+            )
+            last_good.update(accepted)
+            if accepted_scoped:
+                names = {s["name"].lower() for s in accepted_scoped}
+                last_good["scoped"] = [
+                    s for s in stored_scoped
+                    if str(s.get("name", "")).lower() not in names
+                ] + accepted_scoped
+            row["lastGood"] = last_good
+            if not complete:
+                return
+            row["fetchedAt"] = now
+            existing_next = _num_or_none(row.get("nextPollAt"))
+            last = _num_or_none(row.get("lastAttemptAt"))
+            if last is not None:
+                floor = last + CANDIDATE_MAX_INTERVAL_S
+                row["nextPollAt"] = (
+                    floor if existing_next is None else max(existing_next, floor)
+                )
+            elif existing_next is None:
+                row["nextPollAt"] = now
+                if _num_or_none(row.get("pollIntervalS")) is None:
+                    row["pollIntervalS"] = CANDIDATE_MAX_INTERVAL_S
+
+        self._mutate(identities, [num], apply)
+        return recorded
+
     def set_poll_plan(
         self,
         plans: dict[str, tuple[float | None, float | None]],
@@ -1412,6 +1556,55 @@ def _num_or_none(value: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) else None
 
 
+def _merge_header_window(header: dict, stored: object) -> dict | None:
+    """The window to store for a header reading of one window, or None when
+    the stored one is newer and the header is a late reply.
+
+    Resets compare as timestamps (:func:`parse_reset_ts`, the reading
+    ``poll_policy`` uses), equal within ``HEADER_RESET_TOLERANCE_S``. An older
+    reset loses; the same reset needs a utilization not below the stored one,
+    since it only grows inside a window; a later reset is a new window. A
+    header with no reset is judged on utilization alone and keeps the stored
+    ``resets_at``. Nothing comparable stored accepts the header.
+    """
+    if not isinstance(stored, dict):
+        return header
+    stored_pct = _num_or_none(stored.get("pct"))
+    stored_reset = parse_reset_ts(stored.get("resets_at"))
+    header_reset = parse_reset_ts(header.get("resets_at"))
+    if header_reset is not None and stored_reset is not None:
+        if header_reset < stored_reset - HEADER_RESET_TOLERANCE_S:
+            return None
+        if header_reset > stored_reset + HEADER_RESET_TOLERANCE_S:
+            return header
+    elif header_reset is not None:
+        return header
+    if stored_pct is not None and header["pct"] < stored_pct:
+        return None
+    if header_reset is not None or stored_reset is None:
+        return header
+    kept = {
+        field: stored[field]
+        for field in ("resets_at", "countdown", "clock")
+        if field in stored
+    }
+    return {**header, **kept}
+
+
+def _pruned_attempts(row: dict, now: float) -> list[float]:
+    """The row's ``attempts`` ledger, filtered to timestamps still inside
+    ``ATTEMPT_WINDOW_S``. A row with no ledger reads as empty."""
+    ledger = row.get("attempts")
+    if not isinstance(ledger, list):
+        return []
+    cutoff = now - ATTEMPT_WINDOW_S
+    ceiling = now + ATTEMPT_FUTURE_SKEW_S
+    return [
+        t for t in ledger
+        if isinstance(t, (int, float)) and cutoff < t <= ceiling
+    ]
+
+
 def _row_eligible(
     row: dict,
     now: float,
@@ -1423,6 +1616,8 @@ def _row_eligible(
     """Fetch eligibility of a stored row, evaluated under the write lock
     (see :meth:`UsageStore.reserve` for the two caller modes and
     ``struck_ok``)."""
+    if len(_pruned_attempts(row, now)) >= ATTEMPTS_PER_HOUR_MAX:
+        return False
     if not struck_ok and int(row.get("authDeadStrikes") or 0) >= AUTH_DEAD_STRIKES:
         return False
     backoff_until = _num_or_none(row.get("backoffUntil"))

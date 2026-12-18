@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 
 import pytest
 
 from claude_swap import oauth, usage_store
+from claude_swap.poll_policy import CANDIDATE_MAX_INTERVAL_S
 from claude_swap.usage_store import (
     BACKOFF_BASE_S,
     BACKOFF_CAP_S,
@@ -1589,6 +1591,390 @@ class TestReserve:
         store.record({"2": FetchRecord(usage=USAGE)}, IDENT)
         other = {"2": ("new@x.com", "org-9")}
         assert set(store.reserve(["2"], other, respect_plans=True)) == {"2"}
+
+
+class TestAttemptLedger:
+    """The hourly attempt cap refuses reserve() in every caller mode once a
+    row holds ATTEMPTS_PER_HOUR_MAX attempts inside the trailing hour, whatever
+    its backoff and plan state."""
+
+    def _seed(self, store, num, **fields):
+        store.path.parent.mkdir(parents=True, exist_ok=True)
+        rows = {}
+        if store.path.exists():
+            rows = json.loads(store.path.read_text(encoding="utf-8")).get(
+                "accounts", {}
+            )
+        row = {"email": IDENT[num][0], "organizationUuid": IDENT[num][1]}
+        row.update(fields)
+        rows[num] = row
+        store.path.write_text(
+            json.dumps({"schemaVersion": 2, "accounts": rows}), encoding="utf-8"
+        )
+
+    def test_at_cap_blocks_reserve_in_both_modes(self, store, clock):
+        now = clock.now
+        self._seed(
+            store,
+            "1",
+            fetchedAt=now - SERVE_TTL_S - 1,
+            nextPollAt=now - 1,
+            attempts=[now - i * 10 for i in range(usage_store.ATTEMPTS_PER_HOUR_MAX)],
+        )
+        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+        assert store.reserve(["1"], IDENT, respect_plans=False) == {}
+
+    def test_an_aged_out_attempt_frees_a_slot_and_is_recorded(self, store, clock):
+        now = clock.now
+        window = usage_store.ATTEMPT_WINDOW_S
+        attempts = [now - window - 1] + [
+            now - i * 10 for i in range(usage_store.ATTEMPTS_PER_HOUR_MAX - 1)
+        ]
+        self._seed(
+            store,
+            "1",
+            fetchedAt=now - SERVE_TTL_S - 1,
+            nextPollAt=now - 1,
+            attempts=attempts,
+        )
+        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+        recorded = json.loads(store.path.read_text(encoding="utf-8"))["accounts"][
+            "1"
+        ]["attempts"]
+        assert now in recorded
+        assert all(t > now - window for t in recorded)
+
+    def test_stamps_after_a_corrected_clock_do_not_hold_the_row(self, store, clock):
+        now = clock.now
+        skew = usage_store.ATTEMPT_FUTURE_SKEW_S
+        self._seed(
+            store,
+            "1",
+            fetchedAt=now - SERVE_TTL_S - 1,
+            nextPollAt=now - 1,
+            attempts=[now + skew + 1000 + i for i in range(usage_store.ATTEMPTS_PER_HOUR_MAX)]
+            + [now + skew],
+        )
+        assert store.entries(IDENT)["1"].attempts_in_window == 1
+        assert set(store.reserve(["1"], IDENT, respect_plans=False)) == {"1"}
+
+    def test_a_capped_row_is_not_a_due_candidate(self, store, clock):
+        now = clock.now
+        self._seed(
+            store,
+            "1",
+            fetchedAt=now - 400,
+            nextPollAt=now - 1,
+            attempts=[now - i * 10 for i in range(usage_store.ATTEMPTS_PER_HOUR_MAX)],
+        )
+        entries = store.entries(IDENT)
+        assert entries["1"].attempts_in_window == usage_store.ATTEMPTS_PER_HOUR_MAX
+        assert due_candidate(["1"], entries, now) is None
+
+
+class TestHeaderReading:
+    """record_header_reading: a reply's own rate-limit headers, no fetch."""
+
+    @staticmethod
+    def _headers(clock, five=None, seven=None, fable=None):
+        headers = {}
+        if five is not None:
+            headers["anthropic-ratelimit-unified-5h-utilization"] = str(five)
+            headers["anthropic-ratelimit-unified-5h-reset"] = str(clock.now + 1800.0)
+        if seven is not None:
+            headers["anthropic-ratelimit-unified-7d-utilization"] = str(seven)
+            headers["anthropic-ratelimit-unified-7d-reset"] = str(clock.now + 86400.0)
+        if fable is not None:
+            headers["anthropic-ratelimit-unified-7d_oi-utilization"] = str(fable)
+        return headers
+
+    def test_merges_the_windows_it_carries_and_keeps_the_rest(self, store, clock):
+        scoped = [{"name": "Fable", "pct": 33.0}]
+        store.record({"1": FetchRecord(usage={**USAGE, "scoped": scoped})}, IDENT)
+        last_attempt = clock.now
+        far_future = clock.now + 1200.0
+        store.set_poll_plan({"1": (far_future, 1200.0)}, IDENT)
+        clock.advance(60)
+
+        assert store.record_header_reading(
+            "1", IDENT, self._headers(clock, five=0.42, seven=0.1)
+        ) is True
+
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good["five_hour"]["pct"] == pytest.approx(42.0)
+        assert entry.last_good["seven_day"]["pct"] == pytest.approx(10.0)
+        assert entry.last_good["scoped"] == scoped
+        assert entry.fetched_at == clock.now
+        assert entry.last_attempt_at == pytest.approx(last_attempt)
+        assert entry.attempts_in_window == 0
+        assert entry.next_poll_at == pytest.approx(far_future)
+
+    def test_a_reply_with_no_window_records_nothing(self, store, clock):
+        assert store.record_header_reading("1", IDENT, {"x": "1"}) is False
+        assert store.entries(IDENT)["1"] == UsageEntry()
+
+    def test_raises_next_poll_at_to_the_candidate_interval_never_earlier(
+        self, store, clock
+    ):
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        attempt = clock.now
+        store.set_poll_plan({"1": (attempt + 30.0, 60.0)}, IDENT)
+        clock.advance(10)
+        store.record_header_reading("1", IDENT, self._headers(clock, 0.5, 0.2))
+        entry = store.entries(IDENT)["1"]
+        assert entry.next_poll_at == pytest.approx(attempt + CANDIDATE_MAX_INTERVAL_S)
+
+    def test_an_unfetched_row_is_given_a_plan_that_is_due_now(self, store, clock):
+        assert store.record_header_reading(
+            "1", IDENT, self._headers(clock, 0.5, 0.2)
+        ) is True
+        entry = store.entries(IDENT)["1"]
+        assert entry.next_poll_at == clock.now
+        assert entry.poll_interval_s == CANDIDATE_MAX_INTERVAL_S
+
+    def test_a_missing_5h_window_is_kept_and_the_reading_is_not_trusted_fresh(
+        self, store, clock
+    ):
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        fetched = clock.now
+        clock.advance(120)
+        assert store.record_header_reading(
+            "1", IDENT, self._headers(clock, seven=0.3)
+        ) is True
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good["five_hour"] == USAGE["five_hour"]
+        assert entry.last_good["seven_day"]["pct"] == pytest.approx(30.0)
+        assert entry.fetched_at == fetched
+
+    def test_a_missing_5h_window_is_complete_for_a_row_that_has_none(
+        self, store, clock
+    ):
+        store.record({"1": FetchRecord(usage={"seven_day": {"pct": 10.0}})}, IDENT)
+        clock.advance(120)
+        store.record_header_reading("1", IDENT, self._headers(clock, seven=0.3))
+        assert store.entries(IDENT)["1"].fetched_at == clock.now
+
+    def test_a_configured_model_keeps_the_endpoint_in_charge(self, store, clock):
+        scoped = [{"name": "Fable", "pct": 33.0}]
+        store.record({"1": FetchRecord(usage={**USAGE, "scoped": scoped})}, IDENT)
+        fetched = clock.now
+        store.set_poll_plan({"1": (clock.now + 100.0, 100.0)}, IDENT)
+        clock.advance(60)
+        assert store.record_header_reading(
+            "1", IDENT, self._headers(clock, 0.9, 0.5), ("Fable",)
+        ) is True
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good["five_hour"]["pct"] == pytest.approx(90.0)
+        assert entry.last_good["scoped"] == scoped
+        assert entry.fetched_at == fetched
+        assert entry.next_poll_at == pytest.approx(fetched + 100.0)
+
+    def test_a_configured_model_records_nothing_without_a_stored_reading(
+        self, store, clock
+    ):
+        assert store.record_header_reading(
+            "1", IDENT, self._headers(clock, 0.9, 0.5), ("Fable",)
+        ) is False
+        assert store.entries(IDENT)["1"].last_good is None
+
+    def test_a_fable_window_in_the_headers_replaces_only_that_window(
+        self, store, clock
+    ):
+        scoped = [{"name": "Fable", "pct": 33.0}, {"name": "Opus", "pct": 5.0}]
+        store.record({"1": FetchRecord(usage={**USAGE, "scoped": scoped})}, IDENT)
+        store.record_header_reading(
+            "1", IDENT, self._headers(clock, 0.1, 0.1, fable=0.6)
+        )
+        by_name = {
+            s["name"]: s["pct"] for s in store.entries(IDENT)["1"].last_good["scoped"]
+        }
+        assert by_name == {"Fable": pytest.approx(60.0), "Opus": 5.0}
+
+    def test_a_configured_model_keeps_the_stored_scoped_window(self, store, clock):
+        scoped = [{"name": "Fable", "pct": 99.9, "probe_after": "2099-01-01T00:00:00+00:00"}]
+        store.record({"1": FetchRecord(usage={**USAGE, "scoped": scoped})}, IDENT)
+        store.record_header_reading(
+            "1", IDENT, self._headers(clock, 0.3, 0.2, fable=0.98), ("Fable",)
+        )
+        assert store.entries(IDENT)["1"].last_good["scoped"] == scoped
+
+    @staticmethod
+    def _iso(ts):
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+    def _store_with_resets(self, store, clock, five_pct, five_reset, scoped=None):
+        usage = {
+            "five_hour": {"pct": five_pct, "resets_at": self._iso(five_reset)},
+            "seven_day": {"pct": 10.0, "resets_at": self._iso(clock.now + 86400.0)},
+        }
+        if scoped is not None:
+            usage["scoped"] = scoped
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+
+    @staticmethod
+    def _five_headers(pct, reset, seven_reset=None, seven=0.1):
+        headers = {
+            "anthropic-ratelimit-unified-5h-utilization": str(pct),
+            "anthropic-ratelimit-unified-7d-utilization": str(seven),
+        }
+        if reset is not None:
+            headers["anthropic-ratelimit-unified-5h-reset"] = str(reset)
+        if seven_reset is not None:
+            headers["anthropic-ratelimit-unified-7d-reset"] = str(seven_reset)
+        return headers
+
+    def test_a_late_reply_with_the_same_reset_and_lower_pct_does_not_regress(
+        self, store, clock
+    ):
+        reset = clock.now + 1800.0
+        self._store_with_resets(store, clock, 42.0, reset)
+        fetched = store.entries(IDENT)["1"].fetched_at
+        clock.advance(30)
+        seven_reset = clock.now - 30 + 86400.0
+        assert store.record_header_reading(
+            "1", IDENT, self._five_headers(0.40, reset + 20.0, seven_reset, 0.05)
+        ) is False
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good["five_hour"]["pct"] == pytest.approx(42.0)
+        assert entry.fetched_at == fetched
+
+    def test_a_late_window_does_not_advance_freshness_for_the_other(
+        self, store, clock
+    ):
+        reset = clock.now + 1800.0
+        self._store_with_resets(store, clock, 42.0, reset)
+        fetched = store.entries(IDENT)["1"].fetched_at
+        clock.advance(30)
+        seven_reset = fetched + 86400.0
+        assert store.record_header_reading(
+            "1", IDENT, self._five_headers(0.40, reset, seven_reset, 0.3)
+        ) is True
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good["five_hour"]["pct"] == pytest.approx(42.0)
+        assert entry.last_good["seven_day"]["pct"] == pytest.approx(30.0)
+        assert entry.fetched_at == fetched
+
+    def test_a_pre_flip_reading_does_not_cover_the_post_flip_one(self, store, clock):
+        new_reset = clock.now + 18000.0
+        self._store_with_resets(store, clock, 0.0, new_reset)
+        old_reset = clock.now - 100.0
+        assert store.record_header_reading(
+            "1", IDENT, self._five_headers(0.97, old_reset, clock.now + 86400.0, 0.05)
+        ) is False
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good["five_hour"]["pct"] == 0.0
+        assert entry.last_good["five_hour"]["resets_at"] == self._iso(new_reset)
+
+    def test_a_header_without_a_reset_keeps_the_stored_resets_at(self, store, clock):
+        reset = clock.now + 1800.0
+        self._store_with_resets(store, clock, 42.0, reset)
+        clock.advance(10)
+        assert store.record_header_reading(
+            "1", IDENT, self._five_headers(0.5, None, clock.now + 86400.0)
+        ) is True
+        window = store.entries(IDENT)["1"].last_good["five_hour"]
+        assert window["pct"] == pytest.approx(50.0)
+        assert window["resets_at"] == self._iso(reset)
+
+    def test_a_header_without_a_reset_and_a_lower_pct_is_ignored(self, store, clock):
+        reset = clock.now + 1800.0
+        self._store_with_resets(store, clock, 42.0, reset)
+        assert store.record_header_reading(
+            "1", IDENT, self._five_headers(0.40, None, clock.now + 86400.0, 0.05)
+        ) is False
+        assert store.entries(IDENT)["1"].last_good["five_hour"]["pct"] == 42.0
+
+    def test_a_new_window_is_accepted_even_with_a_lower_pct(self, store, clock):
+        reset = clock.now + 1800.0
+        self._store_with_resets(store, clock, 97.0, reset)
+        clock.advance(10)
+        new_reset = reset + 18000.0
+        assert store.record_header_reading(
+            "1", IDENT, self._five_headers(0.02, new_reset, clock.now + 86400.0)
+        ) is True
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good["five_hour"]["pct"] == pytest.approx(2.0)
+        assert entry.last_good["five_hour"]["resets_at"] == self._iso(new_reset)
+        assert entry.fetched_at == clock.now
+
+    def test_a_higher_pct_in_the_same_window_is_accepted(self, store, clock):
+        reset = clock.now + 1800.0
+        self._store_with_resets(store, clock, 42.0, reset)
+        clock.advance(10)
+        assert store.record_header_reading(
+            "1", IDENT, self._five_headers(0.55, reset + 5.0, clock.now + 86400.0)
+        ) is True
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good["five_hour"]["pct"] == pytest.approx(55.0)
+        assert entry.fetched_at == clock.now
+
+    def test_a_scoped_item_follows_the_same_rule(self, store, clock):
+        reset = clock.now + 86400.0
+        scoped = [
+            {"name": "Fable", "pct": 50.0, "resets_at": self._iso(reset)},
+            {"name": "Opus", "pct": 5.0},
+        ]
+        self._store_with_resets(store, clock, 42.0, clock.now + 1800.0, scoped)
+        stored_five = store.entries(IDENT)["1"].last_good["five_hour"]
+        headers = {
+            "anthropic-ratelimit-unified-5h-utilization": "0.42",
+            "anthropic-ratelimit-unified-5h-reset": str(clock.now + 1800.0),
+            "anthropic-ratelimit-unified-7d-utilization": "0.1",
+            "anthropic-ratelimit-unified-7d-reset": str(clock.now + 86400.0),
+            "anthropic-ratelimit-unified-7d_oi-utilization": "0.4",
+            "anthropic-ratelimit-unified-7d_oi-reset": str(reset),
+        }
+        fetched = store.entries(IDENT)["1"].fetched_at
+        clock.advance(10)
+        assert store.record_header_reading("1", IDENT, headers) is True
+        entry = store.entries(IDENT)["1"]
+        by_name = {s["name"]: s["pct"] for s in entry.last_good["scoped"]}
+        assert by_name == {"Fable": 50.0, "Opus": 5.0}
+        assert entry.last_good["five_hour"]["pct"] == stored_five["pct"]
+        assert entry.fetched_at == fetched
+        headers["anthropic-ratelimit-unified-7d_oi-utilization"] = "0.6"
+        assert store.record_header_reading("1", IDENT, headers) is True
+        by_name = {
+            s["name"]: s["pct"] for s in store.entries(IDENT)["1"].last_good["scoped"]
+        }
+        assert by_name == {"Fable": pytest.approx(60.0), "Opus": 5.0}
+
+    def test_never_touches_failure_backoff_or_attempts(self, store, clock):
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        store.reserve(["1"], IDENT, respect_plans=False)
+        store.record({"1": FetchRecord(error="http-429", retry_after_s=300.0)}, IDENT)
+        before = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["1"]
+        clock.advance(5)
+        assert store.record_header_reading(
+            "1", IDENT, self._headers(clock, 0.5, 0.2)
+        ) is True
+        after = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["1"]
+        for field in (
+            "consecutiveFailures", "lastError", "last429At", "backoffUntil",
+            "refusedStrikes", "attempts", "lastAttemptAt", "claimUntil",
+        ):
+            assert after.get(field) == before.get(field), field
+        assert after["fetchedAt"] == clock.now
+
+    @pytest.mark.parametrize("error", ["timeout", "http-500", "network"])
+    def test_a_row_failed_on_anything_but_a_429_is_left_alone(
+        self, store, clock, error
+    ):
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        store.record({"1": FetchRecord(error=error)}, IDENT)
+        before = store.entries(IDENT)["1"]
+        clock.advance(5)
+        assert store.record_header_reading(
+            "1", IDENT, self._headers(clock, 0.5, 0.2)
+        ) is False
+        assert store.entries(IDENT)["1"].last_good == before.last_good
+
+    def test_a_struck_row_is_left_alone(self, store, clock):
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
+        assert store.record_header_reading(
+            "1", IDENT, self._headers(clock, 0.5, 0.2)
+        ) is False
 
 
 class TestLast429Marker:
