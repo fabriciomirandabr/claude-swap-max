@@ -276,7 +276,7 @@ class _Request(NamedTuple):
     sent_ts: float           # best guess of when the request was sent (decides the account)
     session: str             # Claude Code session id
     prompt_key: str | None   # the Prompt this request belongs to, if known
-    model: str | None        # model id, e.g. "claude-opus-5-5"
+    model: str | None        # model id, e.g. "claude-opus-5-6"
     msg_id: str | None       # API message id, for counting each response once
     input_tokens: int        # uncached input
     cache_read: int          # input served from the prompt cache
@@ -1092,7 +1092,7 @@ def human(n: int | float) -> str:
 
 
 def short_model(model: str | None) -> str:
-    """Short model name for tables: "claude-opus-5-5" -> "opus 5.5"."""
+    """Short model name for tables: "claude-opus-5-6" -> "opus 5.6"."""
     if not model:
         return "?"
     name = model.removeprefix("claude-")

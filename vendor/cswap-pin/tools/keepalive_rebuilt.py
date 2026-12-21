@@ -246,7 +246,7 @@ def main():
     mode.add_argument("--idle", type=int, metavar="SECONDS", help="idle this long before the ping")
     mode.add_argument("--self-check", action="store_true")
     ap.add_argument("--claude", help="client binary (default: newest under the claude versions dir)")
-    ap.add_argument("--model", default="claude-opus-5-5")
+    ap.add_argument("--model", default="claude-opus-5-6")
     ap.add_argument("--chain-port", type=int, default=8118, help="the egress chain's port")
     args = ap.parse_args()
     if not sys.platform.startswith("linux"):
