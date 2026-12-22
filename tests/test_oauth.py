@@ -2194,7 +2194,7 @@ class TestSetupTokenHeaderProbe:
 
         return fake_urlopen, calls
 
-    FABLE = "claude-fable-5-1"
+    FABLE = "claude-fable-5-2"
 
     @staticmethod
     def _now() -> float:

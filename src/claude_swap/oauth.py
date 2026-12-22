@@ -55,7 +55,7 @@ USAGE_PROBE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
 # Sonnet and Opus probes carry no per-model bucket (checked 2026-11), so they
 # are not probed; a new bucket needs its model and prefix here and its display
 # name and claim in ``_UNIFIED_SCOPED_WINDOWS``.
-USAGE_PROBE_SCOPED_MODELS = {"claude-fable-5-1": "7d_oi"}
+USAGE_PROBE_SCOPED_MODELS = {"claude-fable-5-2": "7d_oi"}
 
 # How long the consume gate lets each step of a refresh request take. A grant
 # is single-use: once the request is out, giving up on a slow reply loses the

@@ -2279,13 +2279,13 @@ class TestSetupTokenHeaderProbeWiring:
         with patch.object(switcher, "_live_session_pids", return_value=[]), \
              patch("claude_swap.oauth.urllib.request.urlopen", side_effect=fake_urlopen):
             first = switcher._collect_usage_entries([info])["3"]
-            assert asked == [oauth.USAGE_PROBE_MODEL, "claude-fable-5-1"]
+            assert asked == [oauth.USAGE_PROBE_MODEL, "claude-fable-5-2"]
             [row] = first.last_good["scoped"]
             assert (row["name"], row["pct"]) == ("Fable", 100.0)
             for elapsed in (900, 1800, 2700):
                 clock["now"] += 900
                 entry = switcher._collect_usage_entries([info], {"3"})["3"]
-        assert asked == [oauth.USAGE_PROBE_MODEL, "claude-fable-5-1"] + [
+        assert asked == [oauth.USAGE_PROBE_MODEL, "claude-fable-5-2"] + [
             oauth.USAGE_PROBE_MODEL
         ] * 3
         assert entry.last_error is None
